@@ -1553,7 +1553,9 @@ class Engine:
                             first_token_seconds=t1 - t0, tokens_per_second=(gen / dt) if gen else 0.0,
                             MB_per_token=(self.reads - reads1) * (self.record_bytes + self.pad) / max(gen, 1) / 1e6,
                             read_ms_per_token=1e3 * (self.read_seconds - read_s1) / max(gen, 1),
-                            kv_gb=_kv_gb())
+                            kv_gb=_kv_gb(),
+                            spec_accept=(spec_acc / spec_draft) if spec_draft else None,
+                            spec_avg_k=(spec_draft / spec_steps) if spec_steps else None)
             if d_cache is not None:
                 # Emit first token, then run lossless speculative draft -> batched verify loop with adaptive K
                 if token not in stop and len(out) < n:

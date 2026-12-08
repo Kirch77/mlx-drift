@@ -209,24 +209,26 @@ HTML = r"""<!doctype html>
   .ibtn:hover{color:var(--tx);background:var(--card2);border-color:var(--border2)}
   .ibtn.active{color:var(--acc);border-color:rgba(56,189,248,.4);background:rgba(56,189,248,.08)}
 
-  /* Single Clean Telemetry Strip */
-  .strip-wrap{flex:0 0 auto;border-bottom:1px solid var(--border);background:rgba(13,13,17,.75);position:relative}
+  /* Single Clean Labeled Telemetry Strip */
+  .strip-wrap{flex:0 0 auto;border-bottom:1px solid var(--border);background:rgba(13,13,17,.82);position:relative}
   .strip{
-    max-width:820px;margin:0 auto;height:46px;padding:0 20px;
-    display:flex;align-items:center;justify-content:space-between;gap:18px
+    max-width:960px;margin:0 auto;min-height:60px;padding:9px 22px;
+    display:grid;grid-template-columns:1.25fr 1.35fr 1.05fr .9fr .95fr;gap:14px;align-items:center
   }
-  .metric{display:flex;align-items:center;gap:10px;min-width:0}
-  .m-val{font:700 17px/1 var(--sans);letter-spacing:-.025em;font-variant-numeric:tabular-nums;color:var(--tx);white-space:nowrap}
-  .m-val.hero{font-size:20px;color:var(--acc)}
-  .m-u{font:500 11.5px var(--mono);color:var(--mut);margin-left:3px}
-  .m-quiet{font:500 11.5px var(--mono);color:var(--tx2);white-space:nowrap}
-  .div{width:1px;height:18px;background:var(--border);flex:0 0 auto}
-  .spark{width:76px;height:22px;flex:0 0 auto}
-  .mbar{width:54px;height:5px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;display:flex;flex:0 0 auto}
-  .mbar-u{height:100%;background:var(--acc);transition:width .3s}
-  .mbar-f{height:100%;background:rgba(52,211,153,.5);transition:width .3s}
-  .pill-ok{font:600 10.5px var(--mono);padding:2px 7px;border-radius:99px;background:rgba(52,211,153,.13);color:var(--ok);border:1px solid rgba(52,211,153,.28)}
-  .pill-bad{font:600 10.5px var(--mono);padding:2px 7px;border-radius:99px;background:rgba(248,113,113,.13);color:var(--bad);border:1px solid rgba(248,113,113,.3)}
+  .stat{display:flex;flex-direction:column;gap:3px;min-width:0;padding-left:14px;border-left:1px solid var(--border)}
+  .stat:first-child{padding-left:0;border-left:0}
+  .slbl{display:flex;align-items:center;justify-content:space-between;gap:6px;font:600 10px var(--mono);letter-spacing:.07em;text-transform:uppercase;color:var(--mut)}
+  .srow{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .m-val{font:700 18px/1.1 var(--sans);letter-spacing:-.025em;font-variant-numeric:tabular-nums;color:var(--tx);white-space:nowrap}
+  .m-val.hero{font-size:21px;color:var(--acc)}
+  .m-u{font:500 11.5px var(--mono);color:var(--tx2);margin-left:3px}
+  .m-quiet{font:500 11px var(--mono);color:var(--tx2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .spark{width:76px;height:24px;flex:0 0 auto}
+  .mbar{width:100%;height:4px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;display:flex;margin-top:2px}
+  .mbar-u{height:100%;background:linear-gradient(90deg,#38bdf8,#818cf8);transition:width .3s}
+  .mbar-f{height:100%;background:rgba(52,211,153,.55);transition:width .3s}
+  .pill-ok{font:600 10px var(--mono);padding:1px 6px;border-radius:99px;background:rgba(52,211,153,.14);color:var(--ok);border:1px solid rgba(52,211,153,.3)}
+  .pill-bad{font:600 10px var(--mono);padding:1px 6px;border-radius:99px;background:rgba(248,113,113,.14);color:var(--bad);border:1px solid rgba(248,113,113,.3)}
   .prog-track{position:absolute;left:0;right:0;bottom:0;height:2px;background:transparent}
   .prog-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--acc),var(--ok));transition:width .16s ease}
 
@@ -258,17 +260,27 @@ HTML = r"""<!doctype html>
   .msg.asst{align-items:flex-start}
   .asst-top{width:100%;display:flex;align-items:center;justify-content:space-between;font:500 12px var(--mono);color:var(--mut);margin-bottom:2px}
   .asst-body{width:100%;font-size:15.5px;line-height:1.72;color:#ececf0;word-break:break-word}
-  .asst-body p{margin:0 0 12px} .asst-body p:last-child{margin-bottom:0}
+  .asst-body p{margin:0 0 11px} .asst-body p:last-child{margin-bottom:0}
   .asst-body ul,.asst-body ol{margin:6px 0 12px;padding-left:22px}
-  .asst-body li{margin:4px 0}
-  .asst-body h1,.asst-body h2,.asst-body h3{margin:14px 0 6px;font-weight:700;letter-spacing:-.02em;color:#fff}
-  .asst-body h3{font-size:15.5px} .asst-body h2{font-size:17px}
-  .asst-body code.inl{font:500 13.5px var(--mono);background:rgba(255,255,255,.07);padding:1px 6px;border-radius:5px;color:#7dd3fc}
+  .asst-body li{margin:5px 0}
+  .asst-body li strong{color:#fff}
+  .asst-body h1,.asst-body h2,.asst-body h3,.asst-body h4{margin:16px 0 7px;font-weight:700;letter-spacing:-.02em;color:#fff;line-height:1.3}
+  .asst-body h1{font-size:20px} .asst-body h2{font-size:17.5px} .asst-body h3{font-size:15.5px} .asst-body h4{font-size:14.5px;color:#d4d4d8}
+  .asst-body blockquote{margin:10px 0 12px;padding:8px 14px;border-left:3px solid var(--acc);background:rgba(56,189,248,.06);border-radius:0 8px 8px 0;color:#d4d4d8}
+  .asst-body hr{border:0;border-top:1px solid var(--border2);margin:16px 0}
+  .asst-body table{width:100%;border-collapse:collapse;margin:12px 0 14px;font-size:13.5px;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+  .asst-body th,.asst-body td{padding:8px 11px;text-align:left;border-bottom:1px solid var(--border)}
+  .asst-body th{background:var(--card2);color:#fff;font-weight:600;font-size:12px;letter-spacing:.02em}
+  .asst-body tr:last-child td{border-bottom:0}
+  .asst-body code.inl{font:500 13.5px var(--mono);background:rgba(255,255,255,.08);padding:1.5px 6px;border-radius:5px;color:#7dd3fc}
+  .math-box{display:inline-block;font:700 15px var(--mono);color:var(--ok);background:rgba(52,211,153,.12);border:1px solid rgba(52,211,153,.35);padding:1px 8px;border-radius:6px}
+  .math-inl{font:500 14px var(--mono);color:#e0f2fe}
   .code-wrap{margin:12px 0 14px;border-radius:11px;border:1px solid var(--border2);background:#0c0c10;overflow:hidden}
   .code-top{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:#131318;border-bottom:1px solid var(--border);font:500 11.5px var(--mono);color:var(--mut)}
   .copy-btn{background:transparent;color:var(--tx2);border:1px solid var(--border);border-radius:6px;padding:2px 8px;font:500 11px var(--sans);cursor:pointer}
   .copy-btn:hover{color:#fff;border-color:var(--border2)}
   .code-wrap pre{margin:0;padding:13px 15px;overflow-x:auto;font:13.5px/1.55 var(--mono);color:#e4e4e7}
+  .hl-k{color:#c084fc} .hl-s{color:#86efac} .hl-c{color:#71717a;font-style:italic} .hl-n{color:#fbbf24} .hl-f{color:#38bdf8}
   .caret{display:inline-block;width:7px;height:16px;background:var(--acc);border-radius:2px;margin-left:3px;vertical-align:-2px;animation:blink .85s infinite}
   @keyframes blink{0%,49%{opacity:1}50%,100%{opacity:0}}
   .sys-note{font:500 12px var(--mono);color:var(--tx2);background:var(--card);border:1px solid var(--border);border-radius:10px;padding:9px 13px}
@@ -315,7 +327,7 @@ HTML = r"""<!doctype html>
   .dbtn.ok{color:var(--ok);border-color:rgba(52,211,153,.3);background:rgba(52,211,153,.09)}
   .dbtn.bad{color:var(--bad);border-color:rgba(248,113,113,.3);background:rgba(248,113,113,.08)}
   .api-box{font:11.5px/1.5 var(--mono);color:var(--tx2);background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:9px 11px;word-break:break-all}
-  @media (max-width:720px){.div,.spark,.mbar{display:none}.strip{gap:10px;padding:0 12px}}
+  @media (max-width:780px){.strip{grid-template-columns:repeat(2,1fr);gap:10px}.stat{border-left:0;padding-left:0}.spark{display:none}}
 </style></head><body>
 <div class="app">
   <header>
@@ -344,24 +356,48 @@ HTML = r"""<!doctype html>
 
   <div class="strip-wrap">
     <div class="strip">
-      <div class="metric">
-        <div><span class="m-val hero" id="tps">—</span><span class="m-u">tok/s</span></div>
-        <svg class="spark" viewBox="0 0 76 22" preserveAspectRatio="none">
-          <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8" stop-opacity=".35"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/></linearGradient></defs>
-          <path id="sparkArea" d="" fill="url(#sg)"/>
-          <path id="sparkLine" d="" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
+      <div class="stat">
+        <div class="slbl"><span>Decode Speed</span><span id="tokCnt">0 tok</span></div>
+        <div class="srow">
+          <div><span class="m-val hero" id="tps">—</span><span class="m-u">tok/s</span></div>
+          <svg class="spark" viewBox="0 0 76 24" preserveAspectRatio="none">
+            <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8" stop-opacity=".35"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/></linearGradient></defs>
+            <path id="sparkArea" d="" fill="url(#sg)"/>
+            <path id="sparkLine" d="" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
       </div>
-      <div class="div"></div>
-      <div class="metric">
-        <div><span class="m-val" id="ram">—</span><span class="m-u" id="ramTot">/ 128 GB</span></div>
+
+      <div class="stat">
+        <div class="slbl"><span id="ramLbl">RAM · 224 GB Model</span><span id="freeTxt" style="color:var(--ok)">— GB free</span></div>
+        <div class="srow">
+          <div><span class="m-val" id="ram">—</span><span class="m-u" id="ramTot">/ 128 GB</span></div>
+        </div>
         <div class="mbar"><div class="mbar-u" id="memUsed" style="width:0%"></div><div class="mbar-f" id="memFree" style="width:70%"></div></div>
-        <span class="m-quiet" id="freeTxt">— GB free</span>
       </div>
-      <div class="div"></div>
-      <div class="metric">
-        <div><span class="m-val" id="ssdms">—</span><span class="m-u">ms SSD</span></div>
-        <span class="pill-ok" id="phitPill" style="display:none">KV Hit</span>
+
+      <div class="stat">
+        <div class="slbl"><span>NVMe SSD Wait</span><span id="covTxt">—</span></div>
+        <div class="srow">
+          <div><span class="m-val" id="ssdms">—</span><span class="m-u">ms/tok</span></div>
+        </div>
+        <div class="m-quiet" id="mbTxt">0 MB/tok from SSD</div>
+      </div>
+
+      <div class="stat">
+        <div class="slbl"><span>First Token</span><span class="pill-ok" id="phitPill" style="display:none">KV Hit</span></div>
+        <div class="srow">
+          <div><span class="m-val" id="ttft">—</span><span class="m-u">s</span></div>
+        </div>
+        <div class="m-quiet" id="ctxTxt">0 ctx tok</div>
+      </div>
+
+      <div class="stat">
+        <div class="slbl"><span>Speculative</span><span id="draftLbl">0.8B draft</span></div>
+        <div class="srow">
+          <div><span class="m-val" id="specAcc" style="color:var(--ok)">—</span><span class="m-u">accept</span></div>
+        </div>
+        <div class="m-quiet" id="specSub">lossless margin 2.5</div>
       </div>
     </div>
     <div class="prog-track"><div class="prog-fill" id="barfill"></div></div>
@@ -403,7 +439,7 @@ HTML = r"""<!doctype html>
     <div>
       <div class="sec-title">Speed &amp; Sampling</div>
       <div class="fgrid">
-        <label class="fld">Spec Draft<select id="draft"><option value="0.8b" selected>Qwen3.5-0.8B</option><option value="2b">Qwen3.5-2B</option><option value="">Off</option></select></label>
+        <label class="fld">Spec Draft<select id="draft" onchange="syncTitle()"><option value="0.8b" selected>Qwen3.5-0.8B</option><option value="2b">Qwen3.5-2B</option><option value="">Off</option></select></label>
         <label class="fld">Adaptive Top-K<select id="tau"><option value="1.0" selected>1.00 (Exact)</option><option value="0.80">0.80 (Fast)</option><option value="0.72">0.72 (Turbo)</option></select></label>
         <label class="fld">Temperature<select id="temp"><option value="0.0" selected>0.0 (Greedy)</option><option value="0.6">0.6 (Chat)</option><option value="0.8">0.8 (Creative)</option></select></label>
         <label class="fld">Spec Margin<input id="margin" type="number" step="0.5" value="2.5"></label>
@@ -470,6 +506,9 @@ function syncTitle(){
   const [name, sz] = txt.split(" · ");
   if($("wTitle")) $("wTitle").textContent = name + ", locally.";
   if($("wSub")) $("wSub").textContent = (sz ? sz + " 4-bit · " : "") + "streamed directly from your MacBook's SSD";
+  if($("ramLbl")) $("ramLbl").textContent = sz ? `RAM · ${sz} Model` : "Unified RAM";
+  const d=$("draft").value;
+  if($("draftLbl")) $("draftLbl").textContent = d ? `${d.toUpperCase()} draft` : "Off";
 }
 function toggleDrawer(force){
   const open = force!==undefined ? force : !$("drawer").classList.contains("open");
@@ -494,38 +533,115 @@ function drawSpark(){
   $("sparkArea").setAttribute("d", d+` L${W},${H} L0,${H} Z`);
 }
 function esc(s){ return s.replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+function highlightCode(raw){
+  // Lightweight zero-dep syntax highlighting for Python/JS/SQL/Bash
+  const tokRe = /(#[^\n]*|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:def|class|return|if|elif|else|for|while|in|import|from|as|try|except|finally|with|lambda|yield|async|await|True|False|None|assert|const|let|var|function|export|SELECT|FROM|WHERE|GROUP|ORDER|BY|LIMIT|AND|OR|NOT)\b|\b\d+(?:\.\d+)?\b)/g;
+  let out="", last=0, m;
+  while((m=tokRe.exec(raw))!==null){
+    if(m.index>last) out+=esc(raw.slice(last,m.index));
+    const t=m[0];
+    if(t.startsWith("#")||t.startsWith("//")) out+=`<span class="hl-c">${esc(t)}</span>`;
+    else if(t.startsWith('"')||t.startsWith("'")) out+=`<span class="hl-s">${esc(t)}</span>`;
+    else if(/^\d/.test(t)) out+=`<span class="hl-n">${esc(t)}</span>`;
+    else out+=`<span class="hl-k">${esc(t)}</span>`;
+    last=m.index+t.length;
+  }
+  if(last<raw.length) out+=esc(raw.slice(last));
+  return out;
+}
+function cleanMath(s){
+  return s
+    .replace(/\\boxed\{([^}]+)\}/g, '<span class="math-box">$1</span>')
+    .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '($1 / $2)')
+    .replace(/\\times/g, "×").replace(/\\div/g, "÷").replace(/\\cdot/g, "·")
+    .replace(/\\approx/g, "≈").replace(/\\le/g, "≤").replace(/\\ge/g, "≥").replace(/\\neq/g, "≠")
+    .replace(/\\pm/g, "±").replace(/\\infty/g, "∞").replace(/\\rightarrow|\\to/g, "→")
+    .replace(/\\text\{([^}]+)\}/g, "$1").replace(/\\,/g, " ");
+}
+function renderInline(txt){
+  // Protect inline code spans first so markdown/math inside backticks stays literal
+  const codes=[];
+  let s = txt.replace(/`([^`\n]+)`/g, (_,c)=>{ codes.push(`<code class="inl">${esc(c)}</code>`); return `\x00C${codes.length-1}\x00`; });
+  s = esc(s);
+  // Clean display/inline LaTeX math ($...$, $$...$$, \(...\), \[...\])
+  s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_,m)=>`<span class="math-inl">${cleanMath(m.trim())}</span>`);
+  s = s.replace(/\\\[([\s\S]+?)\\\]/g, (_,m)=>`<span class="math-inl">${cleanMath(m.trim())}</span>`);
+  s = s.replace(/\\\((.+?)\\\)/g, (_,m)=>`<span class="math-inl">${cleanMath(m.trim())}</span>`);
+  s = s.replace(/\$([^$\n]+?)\$/g, (_,m)=>`<span class="math-inl">${cleanMath(m.trim())}</span>`);
+  s = cleanMath(s);
+  // Bold + italic, bold, italic
+  s = s.replace(/\*\*\*(.+?)\*\*\*/g, "<strong><em>$1</em></strong>");
+  s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s).,!?:;]|$)/g, "$1<em>$2</em>");
+  s = s.replace(/\x00C(\d+)\x00/g, (_,i)=>codes[+i]);
+  return s;
+}
 function renderMD(src, streaming){
   const parts = src.split(/(```[\s\S]*?```)/g);
   let html="";
   parts.forEach(p=>{
     if(p.startsWith("```")){
       const m=p.match(/^```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```$/);
-      const lang=(m&&m[1])?m[1]:"code", code=m?m[2]:p.slice(3);
-      html+=`<div class="code-wrap"><div class="code-top"><span>${esc(lang)}</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div><pre><code>${esc(code.replace(/\n$/,''))}</code></pre></div>`;
+      const lang=(m&&m[1])?m[1]:"code", code=(m?m[2]:p.slice(3)).replace(/\n$/,'');
+      html+=`<div class="code-wrap"><div class="code-top"><span>${esc(lang)}</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div><pre><code>${highlightCode(code)}</code></pre></div>`;
     } else if(p.includes("```") && streaming){
       const i=p.indexOf("```"), before=p.slice(0,i), rest=p.slice(i+3), nl=rest.indexOf("\n");
       const lang=nl>=0?rest.slice(0,nl).trim()||"code":"code", code=nl>=0?rest.slice(nl+1):"";
-      if(before) html+=renderInlineBlock(before);
-      html+=`<div class="code-wrap"><div class="code-top"><span>${esc(lang)}</span></div><pre><code>${esc(code)}<span class="caret"></span></code></pre></div>`;
-    } else if(p){ html+=renderInlineBlock(p); }
+      if(before) html+=renderBlock(before);
+      html+=`<div class="code-wrap"><div class="code-top"><span>${esc(lang)}</span></div><pre><code>${highlightCode(code)}<span class="caret"></span></code></pre></div>`;
+    } else if(p){ html+=renderBlock(p); }
   });
   if(streaming && (src.split("```").length%2===1) && !html.includes('class="caret"')){
     if(html.endsWith("</p>")) html=html.slice(0,-4)+'<span class="caret"></span></p>';
+    else if(html.endsWith("</li></ul>")) html=html.slice(0,-10)+'<span class="caret"></span></li></ul>';
+    else if(html.endsWith("</li></ol>")) html=html.slice(0,-10)+'<span class="caret"></span></li></ol>';
     else html+='<span class="caret"></span>';
   }
   return html;
 }
-function renderInlineBlock(txt){
-  let s=esc(txt);
-  s=s.replace(/^### (.+)$/gm,"<h3>$1</h3>").replace(/^## (.+)$/gm,"<h2>$1</h2>").replace(/^# (.+)$/gm,"<h1>$1</h1>");
-  s=s.replace(/\*\*(.+?)\*\*/g,"<strong>$1</strong>").replace(/`([^`\n]+)`/g,'<code class="inl">$1</code>');
-  const lines=s.split("\n"); let out="", inUl=false;
-  for(const ln of lines){
-    const bm=ln.match(/^\s*[-*]\s+(.+)$/);
-    if(bm){ if(!inUl){out+="<ul>";inUl=true;} out+=`<li>${bm[1]}</li>`; }
-    else { if(inUl){out+="</ul>";inUl=false;} if(ln.startsWith("<h")) out+=ln; else if(ln.trim()==="") out+="<p></p>"; else out+=`<p>${ln}</p>`; }
+function renderBlock(txt){
+  const lines = txt.split("\n");
+  let out="", listType=null, tblRows=[], para=[];
+  const flushPara = () => { if(para.length){ out += `<p>${renderInline(para.join("<br>"))}</p>`; para=[]; } };
+  const flushList = () => { if(listType){ out += `</${listType}>`; listType=null; } };
+  const flushTbl = () => {
+    if(!tblRows.length) return;
+    out += "<table>";
+    tblRows.forEach((cells, idx)=>{
+      const tag = idx===0 ? "th" : "td";
+      out += "<tr>" + cells.map(c=>`<${tag}>${renderInline(c.trim())}</${tag}>`).join("") + "</tr>";
+    });
+    out += "</table>";
+    tblRows=[];
+  };
+  for(let i=0; i<lines.length; i++){
+    const ln = lines[i], tr = ln.trim();
+    if(!tr){ flushPara(); flushList(); flushTbl(); continue; }
+    // Markdown Table row
+    if(tr.startsWith("|") && tr.endsWith("|") && tr.length>2){
+      flushPara(); flushList();
+      if(/^\|[\s:|-]+\|$/.test(tr)) continue; // separator row
+      tblRows.push(tr.slice(1,-1).split("|"));
+      continue;
+    } else { flushTbl(); }
+    // Horizontal rule
+    if(/^([-*_])\1{2,}$/.test(tr)){ flushPara(); flushList(); out+="<hr>"; continue; }
+    // Headings
+    const hm = tr.match(/^(#{1,4})\s+(.+)$/);
+    if(hm){ flushPara(); flushList(); const lvl=hm[1].length; out+=`<h${lvl}>${renderInline(hm[2])}</h${lvl}>`; continue; }
+    // Blockquote
+    const bq = tr.match(/^>\s?(.*)$/);
+    if(bq){ flushPara(); flushList(); out+=`<blockquote>${renderInline(bq[1])}</blockquote>`; continue; }
+    // Unordered list
+    const um = ln.match(/^\s*[-*•]\s+(.+)$/);
+    if(um){ flushPara(); if(listType!=="ul"){ flushList(); out+="<ul>"; listType="ul"; } out+=`<li>${renderInline(um[1])}</li>`; continue; }
+    // Ordered list
+    const om = ln.match(/^\s*\d+[.)]\s+(.+)$/);
+    if(om){ flushPara(); if(listType!=="ol"){ flushList(); out+="<ol>"; listType="ol"; } out+=`<li>${renderInline(om[1])}</li>`; continue; }
+    flushList();
+    para.push(ln);
   }
-  if(inUl) out+="</ul>";
+  flushPara(); flushList(); flushTbl();
   return out;
 }
 function copyCode(btn){
@@ -574,6 +690,9 @@ async function refreshSnaps(){
     (r.snapshots||[]).forEach(s=>{ const o=document.createElement("option"); o.value=s.name; o.textContent=`${s.name} (${s.tokens} tok)`; sel.appendChild(o); });
     hasTurns=(r.turns||0)>0||(r.kv_tokens||0)>0;
     updateMemUI(r.active_gb, r.os_avail_gb, r.os_total_gb);
+    $("ctxTxt").textContent = `${(r.kv_tokens||0).toLocaleString()} ctx · ${r.turns||0} turns`;
+    if(r.eff_cov) $("covTxt").textContent = `${(r.eff_cov*100).toFixed(0)}%${r.warm_slots>0?" Dual":" in RAM"}`;
+    else if(r.eff_keep) $("covTxt").textContent = `${(r.eff_keep*100).toFixed(0)}% in RAM`;
   }catch(_){}
 }
 async function clearKV(){
@@ -581,7 +700,9 @@ async function clearKV(){
   await fetch("/clear",{method:"POST"});
   hasTurns=false; hist=[]; drawSpark();
   $("verdict").innerHTML=""; $("phitPill").style.display="none";
-  $("tps").textContent="—"; $("ssdms").textContent="—"; $("barfill").style.width="0%";
+  $("tps").textContent="—"; $("ssdms").textContent="—"; $("ttft").textContent="—"; $("specAcc").textContent="—";
+  $("tokCnt").textContent="0 tok"; $("mbTxt").textContent="0 MB/tok from SSD"; $("ctxTxt").textContent="0 ctx tok";
+  $("barfill").style.width="0%";
   const w=$("welcome"); $("chat").innerHTML="";
   if(w){ w.style.display=""; $("chat").appendChild(w); syncTitle(); }
   setStatus("Ready","ok"); refreshSnaps();
@@ -653,6 +774,8 @@ function start(mode, cont){
     if(d.type==="info"){
       setStatus(d.msg,"busy");
       if(d.active_gb!=null) updateMemUI(d.active_gb,d.os_avail_gb,d.os_total_gb);
+      if(d.eff_cov) $("covTxt").textContent=`${(d.eff_cov*100).toFixed(0)}%${d.warm_slots>0?" Dual":" in RAM"}`;
+      if(d.ctx) $("ctxTxt").textContent=`${d.ctx.toLocaleString()} prompt tok`;
       if(d.prompt_preview){
         const prev=document.createElement("div"); prev.className="sys-note"; prev.textContent=d.prompt_preview;
         $("chat").insertBefore(prev, curBody.parentElement);
@@ -660,8 +783,11 @@ function start(mode, cont){
     }
     else if(d.type==="prefill"){
       const pct=Math.round(100*d.done/Math.max(d.total,1));
+      const newDone=Math.max(d.done-(d.prefix_hit||0),0);
+      const pTps=(newDone/Math.max(d.elapsed,.01)).toFixed(0);
       $("barfill").style.width=pct+"%";
       setStatus(`Prefilling ${pct}%`,"busy");
+      $("ctxTxt").textContent=`${d.done.toLocaleString()} / ${d.total.toLocaleString()} · ${pTps} t/s`;
       if(d.prefix_hit>0){
         $("phitPill").style.display="inline-block";
         $("phitPill").textContent=`${(100*d.prefix_hit/Math.max(d.total,1)).toFixed(0)}% KV hit`;
@@ -670,19 +796,33 @@ function start(mode, cont){
     else if(d.type==="token"){
       $("barfill").style.width="100%"; setStatus("Streaming","busy");
       curRaw+=d.text; curBody.innerHTML=renderMD(curRaw,true); scrollBottom();
+      $("tokCnt").textContent=`${d.tokens} tok`;
+      $("ttft").textContent=d.first_token_seconds.toFixed(2);
       if(d.tokens_per_second>0){
         $("tps").textContent=d.tokens_per_second.toFixed(1);
         hist.push(d.tokens_per_second); drawSpark();
       }
-      if(d.tokens>1) $("ssdms").textContent=d.read_ms_per_token.toFixed(1);
+      if(d.tokens>1){
+        $("ssdms").textContent=d.read_ms_per_token.toFixed(1);
+        $("mbTxt").textContent=`${d.MB_per_token.toFixed(0)} MB/tok from SSD`;
+      }
+      if(d.spec_accept!=null){
+        $("specAcc").textContent=(100*d.spec_accept).toFixed(0)+"%";
+        if(d.spec_avg_k) $("specSub").textContent=`avg K=${d.spec_avg_k.toFixed(1)} · lossless`;
+      }
       if(d.active_gb!=null) updateMemUI(d.active_gb,d.os_avail_gb,d.os_total_gb);
     }
     else if(d.type==="done"){
       curBody.innerHTML=renderMD(curRaw,false);
       const st=d.stats||{}, parts=[];
       if(st.tokens_per_second) parts.push(`${st.tokens_per_second.toFixed(1)} tok/s`);
-      if(st.spec_accept!=null) parts.push(`${(100*st.spec_accept).toFixed(0)}% spec`);
-      if(st.first_token_seconds!=null) parts.push(`${st.first_token_seconds.toFixed(1)}s TTFT`);
+      if(st.spec_accept!=null){
+        const sp=(100*st.spec_accept).toFixed(0)+"%";
+        $("specAcc").textContent=sp;
+        if(st.spec_avg_k) $("specSub").textContent=`avg K=${st.spec_avg_k.toFixed(1)} · lossless`;
+        parts.push(`${sp} spec`);
+      } else { $("specAcc").textContent="Off"; }
+      if(st.first_token_seconds!=null) parts.push(`${st.first_token_seconds.toFixed(2)}s TTFT`);
       curMeta.textContent=parts.join(" · ");
       if(d.verdict) $("verdict").innerHTML=`<span class="${d.pass?'pill-ok':'pill-bad'}">${esc(d.verdict)}</span>`;
       hasTurns=true; es.close(); es=null; finishUI("Ready");
