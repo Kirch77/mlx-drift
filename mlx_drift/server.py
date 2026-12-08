@@ -38,7 +38,7 @@ DRAFTS = {
     "0.8b": "mlx-community/Qwen3.5-0.8B-4bit",
     "2b": "mlx-community/Qwen3.5-2B-4bit",
 }
-DEFAULTS = dict(model="qwen397b", draft="0.8b", sync=3, keep=1.0, headroom=32.0, bar=0.06, prompt_bar=0.15, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5)
+DEFAULTS = dict(model="qwen397b", draft="0.8b", sync=3, keep=1.0, headroom=32.0, bar=0.06, prompt_bar=0.15, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5, warm_ratio="auto")
 SNAPS = RUNS / "snapshots"
 MLX = ThreadPoolExecutor(max_workers=1)     # keep all MLX/Metal GPU ops on one consistent thread
 STATE = dict(eng=None, cfg=None, stop=False, msgs=[], api_msgs=[])
@@ -99,7 +99,7 @@ def get_engine(cfg):
     """Load or reuse engine if model/keep/qne/draft matches; update lightweight runtime dials in place."""
     model_id = resolve_model(cfg["model"])
     draft_id = resolve_draft(cfg["draft"], model_id)
-    key = (model_id, cfg["keep"], cfg["qne"], draft_id)
+    key = (model_id, cfg["keep"], cfg["qne"], draft_id, cfg["warm_ratio"])
     if STATE["eng"] is None or STATE["cfg"] != key:
         if STATE["eng"] is not None:
             STATE["eng"].close()
@@ -110,7 +110,8 @@ def get_engine(cfg):
         STATE["eng"] = Engine(model_id, keep=cfg["keep"], bar=cfg["bar"], prompt_bar=cfg["prompt_bar"],
                               stand_in=cfg["stand_in"], chunk=cfg["chunk"], kv_bits=cfg["kv_bits"], kv_pages=cfg["kv_pages"],
                               quant_non_experts=cfg["qne"], headroom_gb=cfg["headroom"], sync_every=cfg["sync"],
-                              draft_model=draft_id, draft_k=5, draft_margin=cfg["draft_margin"], expert_tau=cfg["expert_tau"])
+                              draft_model=draft_id, draft_k=5, draft_margin=cfg["draft_margin"],
+                              expert_tau=cfg["expert_tau"], warm_ratio=cfg["warm_ratio"])
         STATE["cfg"] = key
         STATE["msgs"] = []
         STATE["api_msgs"] = []
@@ -366,6 +367,7 @@ def cfg_from_q(q):
         qne=(qne_raw if qne_raw in ("mixed", "auto") else int(qne_raw)) if qne_raw else "auto",
         expert_tau=float(q.get("tau", DEFAULTS["expert_tau"])),
         draft_margin=float(q.get("margin", DEFAULTS["draft_margin"])),
+        warm_ratio=(q.get("warm", DEFAULTS["warm_ratio"]) if str(q.get("warm", DEFAULTS["warm_ratio"])).lower() == "auto" else float(q.get("warm", DEFAULTS["warm_ratio"]))),
     )
 
 
@@ -642,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(404); self.end_headers()
 
 
-def run_server(host="127.0.0.1", port=8765, model=None, draft=None, headroom=None, sync=None, expert_tau=None, draft_margin=None):
+def run_server(host="127.0.0.1", port=8765, model=None, draft=None, headroom=None, sync=None, expert_tau=None, draft_margin=None, warm_ratio=None):
     global HTML
     if model:
         DEFAULTS["model"] = model
@@ -659,6 +661,8 @@ def run_server(host="127.0.0.1", port=8765, model=None, draft=None, headroom=Non
         DEFAULTS["expert_tau"] = float(expert_tau)
     if draft_margin is not None:
         DEFAULTS["draft_margin"] = float(draft_margin)
+    if warm_ratio is not None:
+        DEFAULTS["warm_ratio"] = "auto" if str(warm_ratio).lower() == "auto" else float(warm_ratio)
     print(f"Live monitor running at http://{host}:{port}", flush=True)
     print(f"OpenAI API endpoint ready at http://{host}:{port}/v1/chat/completions", flush=True)
     ThreadingHTTPServer((host, port), Handler).serve_forever()

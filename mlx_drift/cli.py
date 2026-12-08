@@ -31,6 +31,7 @@ def main(argv=None):
     p_srv.add_argument("--sync", type=int, default=None, help="SSD sync cadence (1=strict, 2=balanced, 3=fastest)")
     p_srv.add_argument("--expert-tau", type=float, default=None, help="Router-entropy Adaptive Top-K threshold (1.0=exact, 0.80=fast, 0.72=turbo)")
     p_srv.add_argument("--draft-margin", type=float, default=None, help="Speculative draft logit-margin cutoff (default 2.5; 0=fixed K)")
+    p_srv.add_argument("--warm-ratio", type=str, default=None, help="Dual-Tier Warm 2-bit RAM fraction ('auto', 0.0=all 4-bit, 0.5-0.65=Dual-Tier)")
 
     # calibrate
     p_cal = sub.add_parser("calibrate", help="Run 20s auto-calibration (saves useful.npy + profile.json)")
@@ -48,6 +49,7 @@ def main(argv=None):
     p_run.add_argument("--temperature", type=float, default=0.0)
     p_run.add_argument("--expert-tau", type=float, default=1.0, help="Router-entropy Adaptive Top-K threshold (1.0=exact, 0.80=fast, 0.72=turbo)")
     p_run.add_argument("--draft-margin", type=float, default=2.5, help="Speculative draft logit-margin cutoff (default 2.5; 0=fixed K)")
+    p_run.add_argument("--warm-ratio", type=str, default="auto", help="Dual-Tier Warm 2-bit RAM fraction ('auto', 0.0=all 4-bit, 0.5-0.65=Dual-Tier)")
 
     args = ap.parse_args(argv)
 
@@ -57,7 +59,7 @@ def main(argv=None):
     elif args.cmd == "serve":
         from .server import run_server
         run_server(host=args.host, port=args.port, model=args.model, draft=args.draft, headroom=args.headroom, sync=args.sync,
-                   expert_tau=args.expert_tau, draft_margin=args.draft_margin)
+                   expert_tau=args.expert_tau, draft_margin=args.draft_margin, warm_ratio=args.warm_ratio)
     elif args.cmd == "calibrate":
         from .engine import Engine
         eng = Engine(args.model, headroom_gb=args.headroom)
@@ -69,7 +71,7 @@ def main(argv=None):
     elif args.cmd == "run":
         from .engine import Engine
         eng = Engine(args.model, headroom_gb=args.headroom, draft_model=args.draft,
-                     expert_tau=args.expert_tau, draft_margin=args.draft_margin)
+                     expert_tau=args.expert_tau, draft_margin=args.draft_margin, warm_ratio=args.warm_ratio)
         try:
             text = " ".join(args.prompt) or "Why is the sky blue? Answer in three sentences."
             try:

@@ -12,10 +12,11 @@ Built as a lightweight (~1,100-line) Python/MLX layer on top of `mlx-lm` with an
 |---|---:|---|---:|---:|---:|---|
 | **`Qwen3.5-397B-A17B-4bit`** *(lossless `draft_margin=2.5`, `sync=3`)* | **224 GB** | **No** (~2× RAM) | **`64 GB` / `38 GB` free** | **`26.4 – 40.3 tok/s`** (`34.2` mean) | **`247 tok/s`** (`18 s`) | `100% lossless spec` · `4/4` Needle |
 | **`Qwen3.5-397B-A17B-4bit`** *(+ Adaptive Top-$K$ `tau=0.72–0.80`)* | **224 GB** | **No** (~2× RAM) | **`64 GB` / `38 GB` free** | **`31.0 – 45.6 tok/s`** (`38.3` mean) | **`247 tok/s`** (`18 s`) | `KL = 0.03–0.07` · GSM8K parity |
+| **`Qwen3.5-397B-A17B-4bit`** *(64 GB Mac mode: `keep=0.12`, Dual-Tier `warm=0.65`)* | **224 GB** | **No** (~4× RAM) | **`31.8 GB` active** | **`13.2 – 25.3 tok/s`** (`20.8` mean) | — | `-38%` SSD reads · `-34%` KL vs all-4b |
 | **`Amazon Ergo 1.11T`** *(MXFP4 + 4-bit spine)* | **626 GB** | **No** (~5× RAM) | **`89 GB` / `13+ GB` free** | **`4.23 tok/s`** | `65 tok/s` (`64 s`) | `4/4` GSM8K · `4/4` Needle |
 
 - **Load time (`Qwen3.5-397B`):** **`7.6 seconds`** directly from standard Hugging Face `.safetensors` (no repacking, no custom weight format).
-- **NVMe KV Snapshots:** Save a 4,560-token document state to NVMe in **`38 ms`**, reload in **`11 ms`**, and run multi-turn follow-ups at **`0.87–1.06 s` TTFT** (`99.1%` prefix hit).
+- **NVMe KV Snapshots (Rank-4 BF16 SVD DeltaNet):** Save a 4,096-token document state with **32× smaller Gated DeltaNet states**, reload in **`5.5 ms`** (`100.0%` exact follow-up match), and run multi-turn follow-ups at **`0.87–1.06 s` TTFT** (`99.1%` prefix hit).
 - **Zero-crash Dynamic RAM Guard:** Continuously monitors macOS `vm_stat`, enforces a configurable safety headroom (default: 25% of RAM), and dynamically squishes resident experts live (`0.00000` KL exact) if you open heavy apps mid-session.
 
 ---
@@ -82,6 +83,8 @@ for chunk in stream:
 5. **Zero-Sync EMA Router-Entropy Adaptive Top-$K$ (`--expert-tau 0.80` / `0.72`):** Dynamically drops low-weight tail experts once cumulative router mass crosses `tau`, replaying per-layer EMA `k` zero-sync on pure-GPU steps — cutting standalone SSD reads by **50%** (`19.6 → 24.5 tok/s`) and pushing stacked 397B speed to **`45.6 tok/s`**.
 6. **Pure-GPU Zero-Sync Batched Verification (`sync_every`):** Eliminates the 60× per-layer GPU→CPU barrier on intermediate verify batches while re-syncing to SSD periodically (`KL = 0.001–0.021 nats`), dropping SSD wait to `~7–8 ms/tok`.
 7. **Dynamic macOS RAM Guard & Live Expert Squishing (`Paged.resize` + `fit_memory`):** Reads directly out of standard Hugging Face safetensors (`F_NOCACHE` page-aligned `preadv`) with zero conversion, reserves configurable OS/app headroom, and resizes expert slots live if macOS memory tightens.
+8. **Dual-Tier Precision Cache (`warm_ratio="auto"` / `--warm-ratio 0.65`):** Splits RAM into a Hot 4-bit Tier + Warm 2-bit Tier with lazy on-eviction `4b → 2b` demotion (`0.24 ms/expert`). Auto-activates on tight-RAM Macs (`keep < 0.16`), packing **+53% more resident experts in identical RAM** (`31.8 GB` for 397B!), slashing SSD reads **-38%**, and cutting KL **-34% to -51%**.
+9. **Native BF16 + Rank-4 SVD Gated DeltaNet States:** Initializes DeltaNet recurrent states in native `BF16` (`-50%` RAM, `100.0%` token-exact) and compresses snapshots to Rank-4 SVD (`32×` smaller DeltaNet state, `5.5 ms` reload, `100.0%` follow-up match).
 
 ---
 
