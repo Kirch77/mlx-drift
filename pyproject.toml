@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlx-drift"
+version = "0.2.0"
+description = "Run 200B-1T+ MoE LLMs directly from Apple Silicon NVMe SSD at 35-45+ tok/s with dynamic RAM squishing, logit-margin speculative horizon, and adaptive Top-K."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "mlx>=0.24.0",
+    "mlx-lm>=0.24.0",
+    "numpy>=1.26.0",
+    "huggingface-hub>=0.25.0",
+]
+
+[project.scripts]
+mlx-drift = "mlx_drift.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mlx_drift*"]

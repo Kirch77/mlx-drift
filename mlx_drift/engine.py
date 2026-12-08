@@ -1,0 +1,1391 @@
+"""The real thing: a mixture-of-experts model run with most of its experts on the SSD.
+
+The lab (lab.py) runs a model that is fully in memory and counts what a policy *would* read. This engine
+does it: each layer keeps a fixed number of slots for experts in memory, everything else stays in a file,
+and a read lands directly in the model's memory. The rule is the lab's `Drift`:
+
+  1. The layer's router scores every expert for this token. This is the one point per layer where the
+     engine has to look at a result before going on.
+  2. A picked expert that is not in memory is read, and the token waits for it, only if the token would lose
+     more than `bar` of its weight without it: the expert's weight minus the weight of the expert that would
+     stand in for it (step 3). (`swap=False` is the older rule, which reads on the expert's weight alone and
+     needs twice the reading for the same accuracy: probes/regret.py.) It takes the slot of the expert least
+     worth keeping: the one with the least use over a long time (`halflife` tokens) per token since it was
+     last picked. Knowing the future would save 2.5 times the reading here; this rule gets a quarter of the
+     way from "least used lately" (probes/replay.py).
+  3. The router then picks again among the experts that are in memory, and the layer runs.
+  4. Reading ahead (`ahead` layers): the state at this layer, put through the router of a later layer, says
+     quite well which experts that layer will pick (probes/inside.py). Those are read now, without anything
+     waiting, so the SSD works while the GPU computes. The later layer only waits for what is still on its way.
+  5. The prompt is taken `chunk` tokens at a time: tokens in a row share most of their experts, so weights
+     fetched once serve many tokens, and the first token comes several times sooner. A prompt is where most
+     of the reading is (34 experts per prompt token on the 80B model, 22 per written one). `prompt_bar=0.1`
+     cuts it by 60% and the answer comes out 11% less close (probes/close.py, 2026-12-06).
+
+Nothing is copied or prepared: experts are read straight out of the model's own weight files, where each
+layer's experts lie one after another. Which experts are worth starting with is learned by use and kept in
+runs/store/<model>/useful.npy (`remember()`); without that file the engine starts with any and warms up.
+
+    ../venv/bin/python engine.py <model> ["a question"]     a quick try
+"""
+import ctypes
+import fcntl
+import gc
+import importlib.util
+import json
+import mmap
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+from huggingface_hub import snapshot_download
+from mlx.utils import tree_flatten, tree_unflatten
+from mlx_lm import load
+from mlx_lm.models.base import scaled_dot_product_attention
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
+from mlx_lm.models.deepseek_v3 import DeepseekV3Attention
+try:
+    from mlx_lm.models.qwen3_5 import GatedDeltaNet as _GatedDeltaNet, normalize_qk as _normalize_qk
+    from mlx_lm.models.gated_delta import gated_delta_update as _gated_delta_update
+except Exception:
+    _GatedDeltaNet = None
+
+try:
+    import transformers.models.gpt2.tokenization_gpt2 as _gpt2_tok
+    if not hasattr(_gpt2_tok, "bytes_to_unicode"):
+        def _bytes_to_unicode():
+            bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+            cs, n = bs[:], 0
+            for b in range(256):
+                if b not in bs:
+                    bs.append(b); cs.append(256 + n); n += 1
+            return dict(zip(bs, map(chr, cs)))
+        _gpt2_tok.bytes_to_unicode = _bytes_to_unicode
+except Exception:
+    pass
+
+CACHE_DIR = Path(os.environ.get("MLX_DRIFT_HOME", Path.home() / ".cache" / "mlx-drift"))
+RUNS = CACHE_DIR
+readers = ThreadPoolExecutor(16)                    # reads a layer is waiting for run side by side
+early = ThreadPoolExecutor(16)                      # reads for later layers have their own threads, so they never queue ahead of those
+scratch = threading.local()                         # each reader's page-aligned buffer
+PAGE = 16384
+
+
+def home(model):
+    name = model.split("/")[-1]
+    primary = CACHE_DIR / "store" / name
+    legacy = Path.cwd() / "runs" / "store" / name
+    if not (primary / "useful.npy").exists() and (legacy / "useful.npy").exists():
+        return legacy
+    return primary
+
+
+def system_memory():
+    """Query live macOS physical & available (free+inactive+speculative+purgeable) RAM in bytes."""
+    total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
+    out = subprocess.check_output(["vm_stat"], text=True)
+    ps = int(re.search(r"page size of (\d+) bytes", out).group(1))
+    vals = {k.strip(): int(v) for k, v in re.findall(r"^([^:]+):\s+(\d+)\.", out, re.M)}
+    avail = (vals.get("Pages free", 0) + vals.get("Pages inactive", 0)
+             + vals.get("Pages speculative", 0) + vals.get("Pages purgeable", 0)) * ps
+    wired = vals.get("Pages wired down", 0) * ps
+    return dict(total=total, avail=avail, wired=wired)
+
+
+def evict(path):
+    """Drop a file from the system's file cache, so that reading it has to go to the SSD. A file that was
+    written a moment ago is otherwise served from memory at ten times the SSD's speed."""
+    libc = ctypes.CDLL(None)
+    libc.mmap.restype, libc.mmap.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
+    libc.msync.argtypes, libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int], [ctypes.c_void_p, ctypes.c_size_t]
+    fd, size = os.open(path, os.O_RDONLY), os.path.getsize(path)
+    at = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+    assert libc.msync(at, size, 2) == 0                       # 2 = MS_INVALIDATE
+    libc.munmap(at, size)
+    os.close(fd)
+
+
+def plain(dtype):
+    """bfloat16 has no numpy type, so those arrays are handled as their raw 16-bit patterns."""
+    return mx.uint16 if dtype == mx.bfloat16 else dtype
+
+
+def tensors(folder):
+    """Where each of the model's arrays lies on the SSD: name -> (file, first byte, bytes). (The safetensors
+    format: 8 bytes giving the length of a JSON table of contents, the table, then the arrays back to back.)"""
+    found = {}
+    for path in sorted(Path(folder).glob("*.safetensors")):
+        with open(path, "rb") as f:
+            n = int.from_bytes(f.read(8), "little")
+            found.update({name: (path, 8 + n + t["data_offsets"][0], t["data_offsets"][1] - t["data_offsets"][0])
+                          for name, t in json.loads(f.read(n)).items() if name != "__metadata__"})
+    return found
+
+
+def fetch(fd, first, into, pad=0):
+    """Bytes from the SSD into (part of) a slot. The read covers whole pages and lands in page-aligned memory
+    first: only then does it bypass the file cache. `pad` more bytes are read and thrown away."""
+    start, end = first // PAGE * PAGE, -(-(first + len(into)) // PAGE) * PAGE + pad
+    if len(getattr(scratch, "room", b"")) < end - start:
+        scratch.room = mmap.mmap(-1, end - start)
+    assert os.preadv(fd, [memoryview(scratch.room)[:end - start]], start) >= first + len(into) - start
+    into[:] = np.frombuffer(scratch.room, np.uint8, len(into), first - start)
+
+
+def layer_slots(useful, keep, k, power=0.55, lo_mult=0.55, hi_mult=2.2):
+    """Split the same total slot budget across layers using useful.npy tail mass: layers whose top experts
+    leave a heavier tail get more slots; peaked layers get fewer. Exact same total RAM as uniform slots."""
+    L, E = useful.shape
+    base = max(k, round(keep * E))
+    if keep >= 1.0 or base >= E:
+        return np.full(L, min(E, base), dtype=int)
+    total = L * base
+    tails = np.array([max(1e-4, 1.0 - np.sort(u / max(u.sum(), 1e-12))[::-1][:base].sum()) for u in useful], dtype=np.float64)
+    raw = np.power(tails, power)
+    lo, hi = max(k * 2, round(base * lo_mult)), min(E, round(base * hi_mult))
+    scale = total / raw.sum()
+    for _ in range(30):
+        alloc = np.clip(raw * scale, lo, hi)
+        diff = total - alloc.sum()
+        if abs(diff) < 1e-6:
+            break
+        free = (alloc > lo + 1e-6) & (alloc < hi - 1e-6)
+        if not free.any():
+            break
+        scale += diff / raw[free].sum()
+    slots = np.floor(alloc).astype(int)
+    rem = total - slots.sum()
+    if rem > 0:
+        frac = alloc - slots; frac[slots >= hi] = -1.0
+        slots[np.argsort(-frac)[:rem]] += 1
+    elif rem < 0:
+        frac = alloc - slots; frac[slots <= lo] = 2.0
+        slots[np.argsort(frac)[:-rem]] -= 1
+    return slots
+
+
+class Paged(nn.Module):
+    """One layer's experts: `slots` of them in memory, the rest where they are in the model's files."""
+
+    def __init__(self, block, norm, prefix, keep, useful, engine, slots=None, attr="switch_mlp", round_weights=False):
+        super().__init__()
+        self.block, self.norm, self.engine = block, norm, engine
+        self.experts_mod, self.round_weights = getattr(block, attr), round_weights
+        self.index, self.slot_jobs = len(engine.paged), {}          # slot -> active read futures
+        self.k = getattr(block, "top_k", None) or getattr(block, "num_experts_per_tok", None) or block.gate.top_k
+        # Routers differ by model family. Qwen: a softmax over the experts. DeepSeek-V3, Kimi K2, and Amazon Ergo:
+        # a sigmoid per expert, a per-expert `bias` added for the pick only, and the layer's output multiplied by `scale`.
+        self.sigmoid = "e_score_correction_bias" in block.gate
+        self.bias = np.array(block.gate.e_score_correction_bias.astype(mx.float32)) if self.sigmoid else 0.0
+        self.scale = getattr(block.gate, "routed_scaling_factor", getattr(block.gate, "scaling", 1.0))
+        self._gate_w = getattr(block.gate, "linear", block.gate).weight if self.sigmoid else None
+        # Swap each (experts, ...) array for a (slots, ...) one. The originals are lazy and are never read.
+        params = tree_flatten(self.experts_mod.parameters())
+        self._param_meta = [(name, a.shape[1:], a.dtype) for name, a in params]
+        experts = params[0][1].shape[0]
+        slots = max(self.k, round(keep * experts) if slots is None else int(slots))
+        self.where = [(engine.file(path), at, size // experts) for path, at, size in (engine.where[prefix + name] for name, _ in params)]
+        self.record_bytes = sum(size for _, _, size in self.where)
+        self.arrays = [mx.zeros((slots, *a.shape[1:]), dtype=plain(a.dtype)) for _, a in params]
+        shown = [raw.view(a.dtype) for raw, (_, a) in zip(self.arrays, params)]                     # same memory, the model's own type
+        self.experts_mod.update(tree_unflatten([(name, a) for (name, _), a in zip(params, shown)]))
+        mx.eval(self.arrays, shown)
+        self.views = [np.frombuffer(a, dtype=np.uint8).reshape(slots, -1) for a in self.arrays]     # writable: reads land here
+        self.slot_of = np.full(experts, -1, dtype=np.int32)  # expert -> slot, -1 = on the SSD
+        self.expert_in = np.full(slots, -1, dtype=np.int32)  # slot -> expert
+        self.use = np.zeros(experts) if useful is None else useful.astype(np.float64).copy()       # each expert's share of the tokens' weight, over a long time
+        self.last, self.t = np.zeros(experts), 0             # the token at which each expert was last picked (or read), and the token count
+        self._res_ids = None
+        self._adapt_k = self.k
+        self.read(np.argsort(-self.use)[:slots])
+        self.wait()
+
+    def resize(self, new_slots):
+        """Dynamically shrink or grow this layer's resident expert slots in place without reloading the model."""
+        new_slots = max(self.k, min(len(self.slot_of), int(new_slots)))
+        cur_slots = len(self.expert_in)
+        if new_slots == cur_slots:
+            return 0
+        self.wait()
+        af = self.engine.age_floor
+        res_slots = np.flatnonzero(self.expert_in >= 0)
+        if len(res_slots) > new_slots:
+            w = self.use[self.expert_in[res_slots]] / (af + self.t - self.last[self.expert_in[res_slots]])
+            keep_old = res_slots[np.argsort(-w)[:new_slots]]
+        else:
+            keep_old = res_slots
+        new_arrays = [mx.zeros((new_slots, *sh), dtype=plain(dt)) for _, sh, dt in self._param_meta]
+        shown = [raw.view(dt) for raw, (_, _, dt) in zip(new_arrays, self._param_meta)]
+        mx.eval(new_arrays, shown)
+        new_views = [np.frombuffer(a, dtype=np.uint8).reshape(new_slots, -1) for a in new_arrays]
+        n_keep = len(keep_old)
+        if n_keep:
+            for nv, ov in zip(new_views, self.views):
+                nv[:n_keep] = ov[keep_old]
+        new_expert_in = np.full(new_slots, -1, dtype=np.int32)
+        new_slot_of = np.full(len(self.slot_of), -1, dtype=np.int32)
+        for new_s, old_s in enumerate(keep_old):
+            e = int(self.expert_in[old_s])
+            new_expert_in[new_s], new_slot_of[e] = e, new_s
+        self.experts_mod.update(tree_unflatten([(name, a) for (name, _, _), a in zip(self._param_meta, shown)]))
+        old_arrays, old_views = self.arrays, self.views
+        self.arrays, self.views, self.expert_in, self.slot_of = new_arrays, new_views, new_expert_in, new_slot_of
+        self._res_ids = None
+        del old_arrays, old_views
+        if new_slots > n_keep:
+            missing = np.flatnonzero(self.slot_of < 0)
+            fill = missing[np.argsort(-self.use[missing])[:new_slots - n_keep]]
+            if len(fill):
+                self.read(fill)
+                self.wait()
+        return new_slots - cur_slots
+
+    def _reap(self):
+        """Clear already-finished reads without blocking."""
+        if not self.slot_jobs:
+            return
+        for sl in [s for s, futs in self.slot_jobs.items() if all(f.done() for f in futs)]:
+            for f in self.slot_jobs.pop(sl):
+                f.result()
+
+    def read(self, experts, keep=(), pool=readers):
+        """Start bringing experts in from the SSD, each into the slot of the expert least worth keeping that is not
+        in `keep`. Worth keeping: much used over a long time, smoothed against short recency spikes."""
+        if len(experts) == 0:
+            return
+        self._reap()
+        held = np.asarray(keep, int)
+        af = self.engine.age_floor
+        def worth():
+            w = np.where(self.expert_in >= 0, self.use[self.expert_in] / (af + self.t - self.last[self.expert_in]), -1.0)     # empty slots go first
+            if len(held):
+                hs = self.slot_of[held]
+                w[hs[hs >= 0]] = np.inf
+            if self.slot_jobs:
+                w[list(self.slot_jobs.keys())] = np.inf                            # a slot still being filled is not given away
+            return w
+        w = worth()
+        avail = int(np.isfinite(w).sum())
+        if avail < len(experts):                                                   # no room: let the reads on their way land first
+            self.wait()
+            w = worth()
+            avail = int(np.isfinite(w).sum())
+        experts = experts[:avail]                                                  # heaviest first; the rest get no slot
+        if len(experts) == 0:
+            return
+        slots = np.argpartition(w, len(experts) - 1)[:len(experts)] if len(experts) < len(w) else np.arange(len(w))
+        pad_each = self.engine.pad // len(self.where) // PAGE * PAGE
+        for expert, slot in zip(experts, slots):
+            expert, slot = int(expert), int(slot)
+            if self.expert_in[slot] >= 0:
+                self.slot_of[self.expert_in[slot]] = -1
+            self.slot_of[expert], self.expert_in[slot] = slot, expert
+            self.slot_jobs[slot] = [pool.submit(fetch, fd, at + expert * size, view[slot], pad_each)       # an expert's arrays lie apart:
+                                    for (fd, at, size), view in zip(self.where, self.views)]               # one read each, side by side
+        self._res_ids = None
+        self.engine.reads += len(experts)
+
+    def wait(self, needed=None):
+        """Wait for reads into this layer to land. When `needed` slots are given, wait only for those
+        so false-positive speculative prefetches never stall the token."""
+        if not self.slot_jobs:
+            return
+        pending = list(self.slot_jobs.keys()) if needed is None else [int(s) for s in needed if int(s) in self.slot_jobs]
+        if not pending:
+            self._reap()
+            return
+        tic = time.perf_counter()
+        for sl in pending:
+            for f in self.slot_jobs.pop(sl, ()):
+                if not f.done():
+                    self.engine.waited_for += 1.0 / len(self.where)
+                f.result()
+        self.engine.read_seconds += time.perf_counter() - tic
+        if needed is not None:
+            self._reap()
+
+    def bring(self, gates, bar, pool=readers, keep=None, picked=None):
+        """Start reading the experts these router scores pick that are missing and worth a read: by the weight they
+        carry or, with `swap`, by exact marginal regret (heaviest missing expert vs worst remaining stand-in)."""
+        rank = gates + self.bias
+        if picked is None:
+            picked = np.argpartition(rank, -self.k)[-self.k:]
+        g_p = gates[picked]
+        tot = g_p.sum()
+        weight = g_p / tot
+        new = self.slot_of[picked] < 0
+        if new.any():
+            miss = picked[new]
+            w_miss = weight[new]
+            if self.engine.swap:
+                spare = np.where(self.slot_of >= 0, rank, -np.inf)
+                spare[picked] = -np.inf
+                n_miss = len(miss)
+                if n_miss == 1:
+                    lost = w_miss - gates[int(np.argmax(spare))] / tot
+                    come = miss[lost > bar]
+                else:
+                    top_sp = np.argpartition(spare, -n_miss)[-n_miss:]
+                    top_sp = top_sp[np.argsort(-spare[top_sp])]
+                    stand_in = gates[top_sp] / tot                             # descending s_1 >= ... >= s_m
+                    order = np.argsort(-w_miss)                                # descending w_1 >= ... >= w_m
+                    # Exact Lagrangian marginal benefit of fetching the f-th heaviest miss: w_f - s_{m+1-f}
+                    come = miss[order[w_miss[order] - stand_in[::-1] > bar]]
+            else:
+                come = miss[w_miss > bar]
+                if len(come) > 1:
+                    come = come[np.argsort(-gates[come])]
+            if len(come):
+                self.read(come, keep=picked if keep is None else keep, pool=pool)
+                self.last[come] = self.t
+        return picked, weight
+
+    def route(self, x):
+        """Every expert's weight for these tokens, as this layer's router gives it."""
+        if self.sigmoid:
+            return mx.sigmoid(x.astype(mx.float32) @ self._gate_w.astype(mx.float32).T)
+        return mx.softmax(self.block.gate(x), axis=-1, precise=True).astype(mx.float32)
+
+    def __call__(self, h):
+        """The layer, for one new token or for several in a row (a stretch of the prompt or verify batch)."""
+        m, e, k, n = self.block, self.engine, self.k, h.shape[1]
+        # Pure-GPU zero-sync fast path: works for both single-token decode and batched speculative verify
+        if e._pure_gpu_step:
+            x = self.norm(h)
+            g = self.route(x)
+            if self._res_ids is None:
+                self._res_ids = mx.array(self.expert_in.astype(np.int32))
+            rg = mx.take(g, self._res_ids, axis=-1)
+            k_eff = max(1, min(k, self._adapt_k)) if e.expert_tau < 0.999 else k
+            if self.sigmoid:
+                rb = mx.take(mx.array(self.bias), self._res_ids)
+                idx = mx.argpartition(-(rg + rb), kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.uint32)
+            else:
+                idx = mx.argpartition(-rg, kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.uint32)
+            w = mx.take_along_axis(rg, idx, axis=-1)
+            w = (self.scale * w / (w.sum(axis=-1, keepdims=True) + 1e-20)).astype(mx.float32)
+            if self.round_weights:
+                w = w.astype(x.dtype).astype(mx.float32)
+            y = self.experts_mod(x, idx)
+            y = (y.astype(mx.float32) * w[..., None]).sum(axis=-2).astype(x.dtype)
+            if hasattr(m, "shared_experts"):
+                return y + m.shared_experts(x)
+            return y + mx.sigmoid(m.shared_expert_gate(x)) * m.shared_expert(x) if hasattr(m, "shared_expert") else y
+        x, later = self.norm(h), (e.paged[self.index + 1:self.index + 1 + e.ahead] if n == 1 else ())
+        scores = mx.concatenate([self.route(x), *(p.route(p.norm(h)) for p in later)]) if later else self.route(x)
+        if e.pause:
+            time.sleep(e.pause)
+        mx.eval(scores)                                       # the one look per layer; reads started earlier go on meanwhile
+        arr = np.array(scores)
+        gates, guesses = arr[0], (arr[1:] if later else ())   # (tokens, experts): this layer's router, then later layers' routers on this state
+        rank = gates + self.bias
+        if n == 1:
+            g, r = gates[0], rank[0]
+            picked = np.argpartition(r, -k)[-k:]
+            k_need = k
+            if e.expert_tau < 0.999:
+                ord_p = np.argsort(-g[picked])
+                picked = picked[ord_p]
+                gp = g[picked]
+                cs = np.cumsum(gp / (gp.sum() + 1e-20))
+                k_need = max(min(e.expert_k_min, k), min(k, int(np.searchsorted(cs, e.expert_tau) + 1)))
+                self._adapt_k = k_need
+                picked = picked[:k_need]
+            else:
+                self._adapt_k = k
+            picked, weight = self.bring(g, e.bar, keep=picked, picked=picked)
+            self.use *= e.decay
+            self.use[picked] += (1 - e.decay) * weight
+            self.last[picked], self.t = self.t, self.t + 1
+            slots_p = self.slot_of[picked]
+            if (slots_p >= 0).all():                          # fast path: every picked expert is resident
+                here_slots, share = slots_p, g[picked]
+            elif not e.stand_in:                              # skip stand-ins for unfetched misses: saves ~20-25% routed GPU compute at 1T
+                ok = slots_p >= 0
+                if ok.any():
+                    here_slots, share = slots_p[ok], g[picked[ok]]
+                else:
+                    here = np.argpartition(np.where(self.slot_of >= 0, r, -np.inf), -1)[-1:]
+                    here_slots, share = self.slot_of[here], g[here]
+            else:
+                here = np.argpartition(np.where(self.slot_of >= 0, r, -np.inf), -k_need)[-k_need:]
+                here_slots, share = self.slot_of[here], g[here]
+            self.wait(here_slots)
+            for j, (p, guess) in enumerate(zip(later, guesses)):
+                p.bring(guess[0], e.bar * (e.ahead_bar + 0.4 * j) if e.bar > 0 else e.bar, early)
+            y = self.experts_mod(x, mx.array(here_slots.astype(np.uint32))[None, None])
+            w_arr = mx.array((self.scale * share / (share.sum() + 1e-20)).astype(np.float32))
+            if self.round_weights:
+                w_arr = w_arr.astype(x.dtype).astype(mx.float32)
+            y = (y.astype(mx.float32) * w_arr[None, None, :, None]).sum(-2).astype(x.dtype)
+        else:
+            eff_bar = e.bar if e._verifying else e.prompt_bar
+            use_adapt = (e.expert_tau < 0.999 and n <= 16)
+            k_need, row_ks = k, None
+            picked_all = np.argpartition(rank, -k)[:, -k:]
+            if use_adapt:
+                g_all = np.take_along_axis(gates, picked_all, 1)
+                ord_all = np.argsort(-g_all, axis=1)
+                picked_all = np.take_along_axis(picked_all, ord_all, 1)
+                g_all = np.take_along_axis(g_all, ord_all, 1)
+                cs = np.cumsum(g_all / (g_all.sum(1, keepdims=True) + 1e-20), axis=1)
+                k_lo = min(e.expert_k_min, k)
+                row_ks = [max(k_lo, min(k, int(np.searchsorted(cs[row], e.expert_tau) + 1))) for row in range(n)]
+                k_need = max(row_ks)
+                self._adapt_k = max(k_lo, min(k, int(round(np.mean(row_ks)))))
+                picked_all = picked_all[:, :k_need]
+            else:
+                self._adapt_k = k
+            if eff_bar < 1.0:
+                chosen = np.unique(picked_all)
+                if eff_bar <= 0 and len(chosen) > len(self.expert_in):
+                    first = self(h[:, :n // 2])
+                    mx.eval(first)
+                    return mx.concatenate([first, self(h[:, n // 2:])], axis=1)
+                g_p = np.take_along_axis(gates, picked_all, 1)
+                tot_p = g_p.sum(1, keepdims=True) + 1e-20
+                w_p = g_p / tot_p
+                chunk_mass = np.zeros(len(self.slot_of), dtype=np.float64)
+                np.add.at(chunk_mass, picked_all.ravel(), w_p.ravel())
+                if eff_bar <= 0:
+                    come, keep_e = chosen[self.slot_of[chosen] < 0], chosen
+                else:
+                    # Exact vectorized per-token regret vs resident stand-ins, fetched in ONE non-thrashing chunk batch
+                    res_mask = self.slot_of >= 0
+                    if e.swap:
+                        spare_g = np.where(res_mask[None], gates, 0.0)
+                        spare_g[np.arange(n)[:, None], picked_all] = 0.0
+                        # Match each token's missing experts against distinct resident stand-ins (exact Lagrangian order)
+                        max_reg = np.zeros(len(self.slot_of), dtype=np.float64)
+                        miss_mask = ~res_mask[picked_all]
+                        for row in np.flatnonzero(miss_mask.any(axis=1)):
+                            m_idx = picked_all[row, miss_mask[row]]
+                            m_w = w_p[row, miss_mask[row]]
+                            nm = len(m_idx)
+                            sp = np.partition(spare_g[row], -nm)[-nm:]
+                            sp.sort()                                 # ascending s_m <= ... <= s_1
+                            ord_m = np.argsort(-m_w)                  # descending w_1 >= ... >= w_m
+                            reg_m = m_w[ord_m] - sp / tot_p[row, 0]
+                            np.maximum.at(max_reg, m_idx[ord_m], reg_m)
+                    else:
+                        max_reg = np.zeros(len(self.slot_of), dtype=np.float64)
+                        np.maximum.at(max_reg, picked_all.ravel(), w_p.ravel())
+                    miss = chosen[(~res_mask[chosen]) & (max_reg[chosen] > eff_bar)]
+                    if len(miss):
+                        miss = miss[np.argsort(-chunk_mass[miss])]
+                        come = miss[:max(1, len(self.expert_in) // 2)]
+                    else:
+                        come = miss
+                    res = chosen[res_mask[chosen]]
+                    keep_e = res[np.argsort(-chunk_mass[res])[:max(0, len(self.expert_in) - len(come))]]
+                if len(come):
+                    self.read(come, keep=keep_e)
+                    self.last[come] = self.t + n - 1
+                self.use *= e.decay ** n
+                self.use += (1 - e.decay ** n) * (chunk_mass / n)
+                self.last[chosen], self.t = self.t + n - 1, self.t + n
+            here = np.argpartition(np.where(self.slot_of >= 0, rank, -np.inf), -k_need)[:, -k_need:]  # pick again, in memory only
+            here_slots = self.slot_of[here]
+            self.wait(np.unique(here_slots))
+            share = np.take_along_axis(gates, here, 1)
+            if row_ks is not None:
+                for row, kr in enumerate(row_ks):
+                    if kr < k_need:
+                        ro = np.argsort(-share[row])
+                        here_slots[row] = here_slots[row, ro]
+                        share[row] = share[row, ro]
+                        share[row, kr:] = 0.0
+            y = self.experts_mod(x, mx.array(here_slots.astype(np.uint32))[None])
+            w_arr = mx.array((self.scale * share / (share.sum(1, keepdims=True) + 1e-20)).astype(np.float32))
+            if self.round_weights:
+                w_arr = w_arr.astype(x.dtype).astype(mx.float32)
+            y = (y.astype(mx.float32) * w_arr[None, ..., None]).sum(-2).astype(x.dtype)
+        if self is e.paged[-1]:
+            mx.eval(y)                                        # nothing may still be waiting to use these slots when the next token's reads land in them
+        if hasattr(m, "shared_experts"):                      # (every other layer's result is worked out at the next layer's look)
+            return y + m.shared_experts(x)
+        return y + mx.sigmoid(m.shared_expert_gate(x)) * m.shared_expert(x) if hasattr(m, "shared_expert") else y
+
+
+class CompactMLACache(KVCache):
+    """Training-free, pure-GPU mixed-precision + Quest [min, max] page-indexed sparse MLA KV cache.
+    Keeps Page 0 (attention sinks, 128 tok), newest local tail (128-255 tok), and all `k_pe` in full 16-bit BF16,
+    compresses bulk middle pages to `bits` (2/3/4-bit, gs=64), and supports sparse decode, sparse multi-token append,
+    exact prefix trimming, and fast safetensors snapshots."""
+
+    def __init__(self, bits=3, group_size=64, page_size=128, top_pages=16):
+        self.bits, self.gs, self.page_size, self.top_pages, self.offset = bits, group_size, page_size, top_pages, 0
+        self.sink_lat, self.sink_pe = None, None              # Page 0: full 16-bit BF16 attention sinks
+        self.q_w, self.q_s, self.q_b, self.p_pe = [], [], [], []
+        self.lmin, self.lmax, self.pmin, self.pmax = [], [], [], []
+        self._dirty, self._W, self.tail_lat, self.tail_pe = True, None, None, None
+
+    @classmethod
+    def from_kv(cls, kv, bits=3, group_size=64, page_size=128, top_pages=16):
+        c = cls(bits=bits, group_size=group_size, page_size=page_size, top_pages=top_pages)
+        t = kv.offset
+        if t > 0:
+            c.append(kv.keys[:, :, :t, :], kv.values[:, :, :t, :])
+        c._build()
+        evals = [x for x in (c.sink_lat, c.sink_pe, c.tail_lat, c.tail_pe) if x is not None]
+        if evals:
+            mx.eval(evals)
+        return c
+
+    def is_trimmable(self):
+        return True
+
+    def _seal(self, lat_p, pe_p):
+        if self.sink_lat is None:
+            self.sink_lat, self.sink_pe = lat_p[None, None], pe_p[None, None]
+            return
+        w, s, bi = mx.quantize(lat_p, group_size=self.gs, bits=self.bits)
+        self.q_w.append(w); self.q_s.append(s); self.q_b.append(bi); self.p_pe.append(pe_p)
+        self.lmin.append(lat_p.min(axis=0)); self.lmax.append(lat_p.max(axis=0))
+        self.pmin.append(pe_p.min(axis=0)); self.pmax.append(pe_p.max(axis=0))
+        self._dirty = True
+
+    def _build(self):
+        if not self._dirty:
+            return
+        if not self.q_w:
+            self._W = self._S = self._B = self._KPE = self._lmin = self._lmax = self._pmin = self._pmax = None
+            self._dirty = False
+            return
+        self._W, self._S, self._B = mx.stack(self.q_w, 0), mx.stack(self.q_s, 0), mx.stack(self.q_b, 0)
+        self._KPE = mx.stack(self.p_pe, 0)
+        self._lmin, self._lmax = mx.stack(self.lmin, 0), mx.stack(self.lmax, 0)
+        self._pmin, self._pmax = mx.stack(self.pmin, 0), mx.stack(self.pmax, 0)
+        mx.eval(self._W, self._S, self._B, self._KPE, self._lmin, self._lmax, self._pmin, self._pmax)
+        self._dirty = False
+
+    def nbytes(self):
+        self._build()
+        return sum(x.nbytes for x in (self.sink_lat, self.sink_pe, self._W, getattr(self, "_S", None), getattr(self, "_B", None),
+                                      getattr(self, "_KPE", None), getattr(self, "_lmin", None), getattr(self, "_lmax", None),
+                                      getattr(self, "_pmin", None), getattr(self, "_pmax", None), self.tail_lat, self.tail_pe) if x is not None)
+
+    def append(self, kv_lat, k_pe):
+        self.offset += kv_lat.shape[2]
+        if self.tail_lat is None:
+            self.tail_lat, self.tail_pe = kv_lat, k_pe
+        else:
+            self.tail_lat = mx.concatenate([self.tail_lat, kv_lat], axis=2)
+            self.tail_pe = mx.concatenate([self.tail_pe, k_pe], axis=2)
+        P, tlen = self.page_size, self.tail_lat.shape[2]
+        # Keep the newest 128-255 tokens unsealed in full 16-bit BF16 (once Page 0 sink is filled)
+        min_tail = P if self.sink_lat is not None else 0
+        if tlen >= P + min_tail:
+            n_full = (tlen - min_tail) // P
+            if self.sink_lat is None and tlen >= 2 * P:
+                n_full = (tlen - P) // P
+            for i in range(n_full):
+                self._seal(self.tail_lat[0, 0, i * P:(i + 1) * P], self.tail_pe[0, 0, i * P:(i + 1) * P])
+            rem = tlen - n_full * P
+            self.tail_lat = self.tail_lat[:, :, n_full * P:] if rem else None
+            self.tail_pe = self.tail_pe[:, :, n_full * P:] if rem else None
+
+    def trim(self, n):
+        n = min(int(n), self.offset)
+        if n <= 0:
+            return 0
+        rem = n
+        self.offset -= n
+        if self.tail_lat is not None:
+            tlen = self.tail_lat.shape[2]
+            if rem < tlen:
+                self.tail_lat, self.tail_pe = self.tail_lat[:, :, :tlen - rem], self.tail_pe[:, :, :tlen - rem]
+                return n
+            rem -= tlen
+            self.tail_lat = self.tail_pe = None
+        while rem > 0 and self.q_w:
+            w, s, bi, pe = self.q_w.pop(), self.q_s.pop(), self.q_b.pop(), self.p_pe.pop()
+            self.lmin.pop(); self.lmax.pop(); self.pmin.pop(); self.pmax.pop()
+            self._dirty = True
+            if rem < self.page_size:
+                keep = self.page_size - rem
+                lat = mx.dequantize(w, s, bi, group_size=self.gs, bits=self.bits)[:keep]
+                self.tail_lat, self.tail_pe = lat[None, None], pe[:keep][None, None]
+                return n
+            rem -= self.page_size
+        if rem > 0 and self.sink_lat is not None:
+            keep = max(self.sink_lat.shape[2] - rem, 0)
+            if keep > 0:
+                self.tail_lat, self.tail_pe = self.sink_lat[:, :, :keep], self.sink_pe[:, :, :keep]
+            self.sink_lat = self.sink_pe = None
+        return n
+
+    def export_tensors(self, prefix):
+        self._build()
+        out = {}
+        for name, arr in (("sink_lat", self.sink_lat), ("sink_pe", self.sink_pe), ("W", self._W), ("S", getattr(self, "_S", None)),
+                          ("B", getattr(self, "_B", None)), ("KPE", getattr(self, "_KPE", None)), ("lmin", getattr(self, "_lmin", None)),
+                          ("lmax", getattr(self, "_lmax", None)), ("pmin", getattr(self, "_pmin", None)), ("pmax", getattr(self, "_pmax", None)),
+                          ("tail_lat", self.tail_lat), ("tail_pe", self.tail_pe)):
+            if arr is not None:
+                out[f"{prefix}.{name}"] = arr
+        return out
+
+    @classmethod
+    def import_tensors(cls, prefix, data, offset, bits=3, group_size=64, page_size=128, top_pages=16):
+        c = cls(bits=bits, group_size=group_size, page_size=page_size, top_pages=top_pages)
+        c.offset = int(offset)
+        c.sink_lat, c.sink_pe = data.get(f"{prefix}.sink_lat"), data.get(f"{prefix}.sink_pe")
+        c.tail_lat, c.tail_pe = data.get(f"{prefix}.tail_lat"), data.get(f"{prefix}.tail_pe")
+        if f"{prefix}.W" in data:
+            W, S, B, KPE = data[f"{prefix}.W"], data[f"{prefix}.S"], data[f"{prefix}.B"], data[f"{prefix}.KPE"]
+            lmin, lmax, pmin, pmax = data[f"{prefix}.lmin"], data[f"{prefix}.lmax"], data[f"{prefix}.pmin"], data[f"{prefix}.pmax"]
+            n_q = W.shape[0]
+            c.q_w, c.q_s, c.q_b, c.p_pe = [W[i] for i in range(n_q)], [S[i] for i in range(n_q)], [B[i] for i in range(n_q)], [KPE[i] for i in range(n_q)]
+            c.lmin, c.lmax, c.pmin, c.pmax = [lmin[i] for i in range(n_q)], [lmax[i] for i in range(n_q)], [pmin[i] for i in range(n_q)], [pmax[i] for i in range(n_q)]
+            c._W, c._S, c._B, c._KPE, c._lmin, c._lmax, c._pmin, c._pmax = W, S, B, KPE, lmin, lmax, pmin, pmax
+            c._dirty = False
+        else:
+            c._dirty = False
+        return c
+
+    def fetch_past(self, q_nope, q_pe, scale):
+        """Fetch past KV before appending new tokens: 16-bit Page 0 sink + sparse top-M quantized pages + local + 16-bit tail."""
+        lats, pes = [], []
+        if self.sink_lat is not None:
+            lats.append(self.sink_lat); pes.append(self.sink_pe)
+        n_q = len(self.q_w)
+        if n_q:
+            self._build()
+            if self.top_pages is None or n_q <= self.top_pages + 1:
+                lats.append(mx.dequantize(self._W.reshape(-1, self._W.shape[-1]), self._S.reshape(-1, self._S.shape[-1]),
+                                          self._B.reshape(-1, self._B.shape[-1]), group_size=self.gs, bits=self.bits)[None, None])
+                pes.append(self._KPE.reshape(1, 1, -1, 64))
+            else:
+                qn, qp = q_nope[0], q_pe[0]                   # (H, L, 512) and (H, L, 64)
+                ub = (mx.maximum(qn, 0) @ self._lmax.T + mx.minimum(qn, 0) @ self._lmin.T +
+                      mx.maximum(qp, 0) @ self._pmax.T + mx.minimum(qp, 0) @ self._pmin.T)
+                scores = (ub * scale).max(axis=(0, 1))
+                top_mid = mx.argpartition(-scores[:n_q - 1], self.top_pages)[:self.top_pages].astype(mx.uint32)
+                sel = mx.concatenate([top_mid, mx.array([n_q - 1], mx.uint32)])
+                lats.append(mx.dequantize(self._W[sel].reshape(-1, self._W.shape[-1]), self._S[sel].reshape(-1, self._S.shape[-1]),
+                                          self._B[sel].reshape(-1, self._B.shape[-1]), group_size=self.gs, bits=self.bits)[None, None])
+                pes.append(self._KPE[sel].reshape(1, 1, -1, 64))
+        if self.tail_lat is not None:
+            lats.append(self.tail_lat); pes.append(self.tail_pe)
+        if not lats:
+            return None, None
+        return mx.concatenate(lats, axis=2), mx.concatenate(pes, axis=2)
+
+
+_orig_mla_call = DeepseekV3Attention.__call__
+def _compact_mla_call(self, x, mask=None, cache=None):
+    if not isinstance(cache, CompactMLACache):
+        return _orig_mla_call(self, x, mask=mask, cache=cache)
+    B, L, _ = x.shape
+    q = self.q_proj(x) if self.q_lora_rank is None else self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x)))
+    q = q.reshape(B, L, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
+    q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
+    compressed_kv, k_pe = mx.split(self.kv_a_proj_with_mqa(x), [self.kv_lora_rank], axis=-1)
+    k_pe = self.rope(k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3), cache.offset)
+    q_pe = self.rope(q_pe, cache.offset)
+    new_lat = mx.expand_dims(self.kv_a_layernorm(compressed_kv), axis=1)
+    q_nope = self.embed_q(q_nope)
+    past_lat, past_pe = cache.fetch_past(q_nope, q_pe, self.scale)
+    if past_lat is not None:
+        S = past_lat.shape[2]
+        kv_lat, k_pe_use = mx.concatenate([past_lat, new_lat], axis=2), mx.concatenate([past_pe, k_pe], axis=2)
+    else:
+        S, kv_lat, k_pe_use = 0, new_lat, k_pe
+    pe_scores = (q_pe * self.scale) @ k_pe_use.swapaxes(-1, -2)
+    if L > 1:
+        ok = mx.arange(L)[:, None] >= mx.arange(L)[None, :]
+        if S > 0:
+            ok = mx.concatenate([mx.ones((L, S), dtype=mx.bool_), ok], axis=1)
+        pe_scores = mx.where(ok[None, None], pe_scores, mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype))
+    out = self.unembed_out(scaled_dot_product_attention(q_nope, kv_lat, kv_lat, cache=None, scale=self.scale, mask=pe_scores))
+    cache.append(new_lat, k_pe)
+    return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+DeepseekV3Attention.__call__ = _compact_mla_call
+
+if _GatedDeltaNet is not None:
+    _orig_gdn_call = _GatedDeltaNet.__call__
+    def _spec_gdn_call(self, inputs, mask=None, cache=None):
+        """Zero-overhead hook on GatedDeltaNet: when `cache._spec_rec` is set during a speculative
+        verify pass, saves lightweight pre-recurrence tensors so rejected tokens roll back bit-exact
+        without re-running any MoE layers."""
+        rec = getattr(cache, "_spec_rec", None) if cache is not None else None
+        if rec is None:
+            return _orig_gdn_call(self, inputs, mask=mask, cache=cache)
+        B, S, _ = inputs.shape
+        qkv = self.in_proj_qkv(inputs)
+        z = self.in_proj_z(inputs).reshape(B, S, self.num_v_heads, self.head_v_dim)
+        b = self.in_proj_b(inputs)
+        a = self.in_proj_a(inputs)
+        conv_state = cache[0] if cache[0] is not None else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype)
+        if mask is not None:
+            qkv = mx.where(mask[..., None], qkv, 0)
+        conv_input = mx.concatenate([conv_state, qkv], axis=1)
+        n_keep = self.conv_kernel_size - 1
+        cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+        conv_out = nn.silu(self.conv1d(conv_input))
+        q, k, v = [
+            t.reshape(B, S, h, d)
+            for t, h, d in zip(
+                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+            )
+        ]
+        prev_state = cache[1]
+        q, k = _normalize_qk(q, k, inv_scale=self.head_k_dim**-0.5, eps=1e-6)
+        rec["args"] = (self, conv_input, n_keep, q, k, v, a, b, prev_state)
+        out, state = _gated_delta_update(q, k, v, a, b, self.A_log, self.dt_bias, prev_state, mask, use_kernel=True)
+        cache[1] = state
+        cache.advance(S)
+        out = self.norm(out, z)
+        return self.out_proj(out.reshape(B, S, -1))
+    _GatedDeltaNet.__call__ = _spec_gdn_call
+
+
+def _rollback_cache(cache, total_len, keep_len):
+    """Bit-exact rollback for mixed KVCache + GatedDeltaNet ArraysCache after verifying `total_len` tokens."""
+    drop = total_len - keep_len
+    to_eval = []
+    for c in cache:
+        rec = getattr(c, "_spec_rec", None)
+        if hasattr(c, "_spec_rec"):
+            c._spec_rec = None
+        if drop <= 0:
+            continue
+        if isinstance(c, KVCache):
+            c.trim(drop)
+        elif rec and "args" in rec:
+            mod, conv_input, n_keep, q, k, v, a, b, prev_state = rec["args"]
+            c[0] = mx.contiguous(conv_input[:, keep_len:keep_len + n_keep, :])
+            if keep_len > 0:
+                _, state = _gated_delta_update(
+                    q[:, :keep_len], k[:, :keep_len], v[:, :keep_len],
+                    a[:, :keep_len], b[:, :keep_len],
+                    mod.A_log, mod.dt_bias, prev_state, None, use_kernel=True
+                )
+                c[1] = state
+            else:
+                c[1] = prev_state
+            to_eval.extend([c[0], c[1]])
+    if to_eval:
+        mx.eval(to_eval)
+
+
+def _probs(logits, temperature=0.0, top_p=1.0):
+    """Return normalized float32 probability vector after temperature + top-p nucleus filtering."""
+    x = np.array(logits.astype(mx.float32), dtype=np.float64)
+    x = (x - x.max()) / max(float(temperature), 1e-6)
+    p = np.exp(x)
+    p /= p.sum()
+    if 0.0 < top_p < 1.0:
+        order = np.argsort(-p)
+        csum = np.cumsum(p[order])
+        cut = int(np.searchsorted(csum, top_p)) + 1
+        keep = order[:max(1, cut)]
+        mask = np.zeros_like(p)
+        mask[keep] = p[keep]
+        p = mask / mask.sum()
+    return p
+
+
+def _sample_from(p, rng):
+    return int(rng.choice(len(p), p=p))
+
+
+class Engine:
+    def __init__(self, model, keep="auto", bar=None, swap=True, stand_in=True, ahead=None, ahead_bar=1.4, chunk=32, halflife=256, age_floor=16.0, uneven=True, prompt_bar=None, kv_bits=None, kv_pages=16, quant_non_experts="auto", headroom_gb=None, sync_every=None, draft_model=None, draft_k=5, adaptive_k=True, draft_margin=2.5, draft_k_min=2, draft_k_max=12, expert_tau=1.0, expert_k_min=3, pad_MB=0, pause_ms=0):
+        self.saved, self.pad, self.paged, self.files = home(model) / "useful.npy", 0, [], {}
+        self.profile_path = home(model) / "profile.json"
+        prof = json.loads(self.profile_path.read_text()) if self.profile_path.exists() else {}
+        self.model_id, self._prefix_ids, self._prefix_cache = str(model), [], None
+        self._draft_model_id, self.draft_model, self.draft_k, self.adaptive_k = draft_model, None, int(draft_k), bool(adaptive_k)
+        self.draft_margin = float(draft_margin) if draft_margin else 0.0
+        self.draft_k_min = max(1, int(draft_k_min))
+        self.draft_k_max = max(self.draft_k_min, int(draft_k_max))
+        self.expert_tau = float(expert_tau)
+        self.expert_k_min = max(1, int(expert_k_min))
+        self._draft_cache, self._draft_ids = None, []
+        self.ahead_bar, self.age_floor, self.stand_in, self.kv_bits, self.kv_pages = ahead_bar, age_floor, stand_in, kv_bits, kv_pages
+        bar = float(prof.get("bar", 0.06)) if bar is None else float(bar)
+        self.bar, self.decay, self.reads, self.read_seconds = bar, 0.5 ** (1 / halflife), 0, 0.0
+        self.pause, self.waited_for, self.swap, self.chunk = 0, 0, swap, chunk  # see `pause_ms` below; `chunk`: prompt tokens taken at once
+        self.prompt_bar = float(prof.get("prompt_bar", bar)) if prompt_bar is None else float(prompt_bar)
+        self.sync_every = max(1, int(prof.get("sync_every", 1) if sync_every is None else sync_every))
+        self._pure_gpu_step, self._verifying = False, False
+        mem0 = system_memory()
+        if headroom_gb is None:
+            headroom_gb = max(6.0, round(0.25 * (mem0["total"] / 1e9)))       # auto-scales to any Mac: ~9 GB on 36G, ~16 GB on 64G, ~32 GB on 128G
+        self.headroom_bytes = float(headroom_gb) * 1e9
+        self.target_keep = 1.0 if keep is None or str(keep).lower() == "auto" else float(keep)
+        self.uneven = uneven
+        self._max_ws = mx.device_info()["max_recommended_working_set_size"]
+        folder = Path(model) if Path(model).exists() else Path(snapshot_download(model))
+        if (folder / "ergo.py").exists() and "mlx_lm.models.ergo" not in sys.modules:
+            spec = importlib.util.spec_from_file_location("mlx_lm.models.ergo", folder / "ergo.py")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["mlx_lm.models.ergo"] = mod
+            spec.loader.exec_module(mod)
+            _orig_ergo_layer = mod.DecoderLayer.__call__
+            def _paged_ergo_layer(layer_self, x, mask=None, cache=None):
+                if not isinstance(layer_self.mlp, Paged):
+                    return _orig_ergo_layer(layer_self, x, mask=mask, cache=cache)
+                h = layer_self.input_layernorm(x).astype(layer_self.branch_dtype)
+                h = layer_self.self_attn(h, mask, cache)
+                h = layer_self.post_attention_layernorm(h.astype(mx.float32))
+                x = layer_self.attention_residual_gate(h, x)
+                h = layer_self.mlp(x)                         # Paged applies pre_feedforward_layernorm + branch_dtype cast
+                h = layer_self.post_feedforward_layernorm(h.astype(mx.float32))
+                return layer_self.feedforward_residual_gate(h, x)
+            mod.DecoderLayer.__call__ = _paged_ergo_layer
+        self.model, self.tok = load(str(folder), lazy=True, tokenizer_config={"trust_remote_code": True})
+        self._lm_root = self.model.language_model if hasattr(self.model, "language_model") else self.model
+        layers = self._lm_root.model.layers
+        # Auto-disable lookahead on hybrid linear-attention (Qwen3.5) models where next-layer guessing thrashes 512E caches
+        if ahead is None:
+            self.ahead = int(prof["ahead"]) if "ahead" in prof else (0 if any(hasattr(l, "linear_attn") for l in layers) else 1)
+        else:
+            self.ahead = int(ahead)
+        self.where, useful = tensors(folder), np.load(self.saved) if self.saved.exists() else None
+        layer_prefix = ("language_model.model.layers."
+                        if any(nm.startswith("language_model.model.layers.") for nm in self.where)
+                        else "model.layers.")
+        moe_layers = [(i, "switch_mlp" if "switch_mlp" in layer.mlp else "experts")
+                      for i, layer in enumerate(layers)
+                      if "switch_mlp" in layer.mlp or "experts" in layer.mlp]
+        b0 = layers[moe_layers[0][0]].mlp
+        k0 = getattr(b0, "top_k", None) or getattr(b0, "num_experts_per_tok", None) or b0.gate.top_k
+        e0 = tree_flatten(getattr(b0, moe_layers[0][1]).parameters())[0][1].shape[0]
+        # Dynamic macOS RAM guard: compute exact safe budget BEFORE allocating anything so macOS never freezes or crashes
+        text_items = [(nm, sz) for nm, (_, _, sz) in self.where.items()
+                      if not nm.startswith(("vision_tower.", "model.visual."))]
+        tot_bytes = sum(sz for _, sz in text_items)
+        exp_bytes = sum(sz for nm, sz in text_items if ".switch_mlp." in nm or ".experts." in nm)
+        raw_spine = tot_bytes - exp_bytes
+        mem = system_memory()
+        safe_budget = min(self._max_ws, max(0, int(mem["avail"] - self.headroom_bytes)))
+        qne_in = str(quant_non_experts).lower() if quant_non_experts is not None else None
+        if qne_in == "auto":
+            # Auto-compress bulky BF16/FP32 spines (>15% of safe RAM budget, e.g. Ergo 50 GB); leave native 4-bit spines untouched
+            qne = "4" if (tot_bytes > 20e9 and raw_spine > 0.15 * max(safe_budget, 1)) else None
+        else:
+            qne = qne_in
+        spine_ratio = {"8": 0.58, "6": 0.48, "mixed": 0.42, "4": 0.36}.get(qne, 1.0)
+        est_spine = raw_spine * spine_ratio
+        self.quant_non_experts = qne
+        kv_reserve = 2.0e9 if tot_bytes > 20e9 else 0.5e9
+        draft_reserve = 1.8e9 if draft_model else 0.0
+        runtime_overhead = 2.0e9 if tot_bytes > 20e9 else 0.2e9
+        avail_for_exp = max(0.0, safe_budget - est_spine - kv_reserve - draft_reserve - runtime_overhead)
+        min_keep = k0 / e0
+        if keep is None or str(keep).lower() == "auto":
+            keep = 1.0
+        keep = float(keep)
+        self.target_keep = keep
+        if exp_bytes > 0 and tot_bytes > 20e9:
+            max_safe_keep = min(1.0, avail_for_exp / exp_bytes)
+            if max_safe_keep < min_keep:
+                raise MemoryError(
+                    f"Not enough free RAM to load safely: need >{(est_spine + exp_bytes * min_keep + kv_reserve + runtime_overhead)/1e9:.1f} GB, "
+                    f"only {safe_budget/1e9:.1f} GB safe (avail={mem['avail']/1e9:.1f} GB minus {headroom_gb:.0f} GB headroom). "
+                    f"Close other apps or choose a smaller spine (4-bit/8-bit)."
+                )
+            if keep > max_safe_keep:
+                print(f"[memory guard] avail={mem['avail']/1e9:.1f} GB (headroom {headroom_gb:.0f} GB) -> squishing keep {keep:.3f} -> {max_safe_keep:.3f}", flush=True)
+                keep = max_safe_keep
+        self.effective_keep, self._k0, self._e0 = float(keep), k0, e0
+        mx.set_wired_limit(max(int(safe_budget), 1 << 30))
+        per_layer = layer_slots(useful, keep, k0) if (uneven and useful is not None and len(useful) == len(moe_layers)) else None
+        tic = time.perf_counter()
+        for idx, (i, attr) in enumerate(moe_layers):
+            layer = layers[i]
+            if hasattr(layer, "pre_feedforward_layernorm"):   # Amazon Ergo: FP32 residual stream -> pre_feedforward_layernorm -> BF16
+                orig_norm, bd = layer.pre_feedforward_layernorm, layer.branch_dtype
+                norm_fn = lambda h, _n=orig_norm, _d=bd: _n(h).astype(_d)
+                layer.mlp = Paged(layer.mlp, norm_fn, f"{layer_prefix}{i}.mlp.{attr}.", keep,
+                                  None if useful is None else useful[idx], self,
+                                  slots=None if per_layer is None else per_layer[idx], attr=attr, round_weights=True)
+            else:
+                layer.mlp = Paged(layer.mlp, layer.post_attention_layernorm, f"{layer_prefix}{i}.mlp.{attr}.", keep,
+                                  None if useful is None else useful[idx], self,
+                                  slots=None if per_layer is None else per_layer[idx], attr=attr)
+                layer.post_attention_layernorm = lambda h: h  # the paged layer applies it: it needs the state before the norm too
+            self.paged.append(layer.mlp)
+        lin_pred = lambda p, m: (isinstance(m, nn.Linear) and not isinstance(m, nn.QuantizedLinear)
+                                 and "gate" not in p and m.weight.shape[-1] % 64 == 0)
+        for layer in layers:
+            if qne == "mixed":
+                # Smart mixed spine: 6-bit attention (sensitive), 4-bit shared experts & dense MLPs
+                attn_mod = getattr(layer, "self_attn", None) or getattr(layer, "linear_attn", None)
+                if attn_mod is not None:
+                    nn.quantize(attn_mod, group_size=64, bits=6, class_predicate=lin_pred)
+                if hasattr(layer.mlp, "block") and hasattr(layer.mlp.block, "shared_experts"):
+                    nn.quantize(layer.mlp.block.shared_experts, group_size=64, bits=4, class_predicate=lin_pred)
+                elif hasattr(layer.mlp, "block") and hasattr(layer.mlp.block, "shared_expert"):
+                    nn.quantize(layer.mlp.block.shared_expert, group_size=64, bits=4, class_predicate=lin_pred)
+                elif hasattr(layer.mlp, "up_proj"):
+                    nn.quantize(layer.mlp, group_size=64, bits=4, class_predicate=lin_pred)
+            elif qne in ("4", "6", "8"):
+                bits = int(qne)
+                nn.quantize(layer, group_size=64, bits=bits, class_predicate=lin_pred)
+            mx.eval(layer.parameters())
+            mx.clear_cache()
+        if qne in ("mixed", "4", "6", "8"):
+            # Cast FP32 embeddings to BF16 (saves 4.3 GB on Ergo) and keep lm_head at 8-bit for sharp logits
+            if hasattr(self._lm_root.model, "embed_tokens") and self._lm_root.model.embed_tokens.weight.dtype == mx.float32:
+                self._lm_root.model.embed_tokens.weight = self._lm_root.model.embed_tokens.weight.astype(mx.bfloat16)
+            nn.quantize(self._lm_root, group_size=64, bits=8, class_predicate=lambda p, m: p == "lm_head" and lin_pred(p, m))
+        mx.eval(self.model.parameters())
+        if draft_model:
+            dfolder = Path(draft_model) if Path(draft_model).exists() else Path(snapshot_download(draft_model))
+            self.draft_model, _ = load(str(dfolder), lazy=False, tokenizer_config={"trust_remote_code": True})
+            mx.eval(self.draft_model.parameters())
+        mx.clear_cache()
+        self.record_bytes, self.experts = self.paged[0].record_bytes, sum(len(p.slot_of) for p in self.paged)
+        self.start = dict(seconds=time.perf_counter() - tic, reads=self.reads, read_seconds=self.read_seconds)
+        self.reads, self.read_seconds, self.pad = 0, 0.0, round(pad_MB * 1e6 / PAGE) * PAGE         # the starting set is read without padding
+        self.pause = pause_ms / 1e3      # a test dial like `pad`: idle this long at every layer, as if the layer took that much longer to compute
+
+    def close(self):
+        """Wait for any pending SSD reads, close all open weight FDs, break reference cycles, and release GPU RAM."""
+        for p in getattr(self, "paged", ()):
+            try:
+                p.wait()
+            except Exception:
+                pass
+            p.arrays, p.views, p.engine = [], [], None
+        if hasattr(self, "paged"):
+            self.paged.clear()
+        for fd in list(getattr(self, "files", {}).values()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if hasattr(self, "files"):
+            self.files.clear()
+        self._prefix_ids, self._prefix_cache, self.model, self._lm_root = [], None, None, None
+        self.draft_model, self._draft_cache, self._draft_ids = None, None, []
+        gc.collect()
+        mx.clear_cache()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def fit_memory(self, allow_grow=True):
+        """Dynamically squish (or restore) resident expert slots when other apps take or release macOS RAM."""
+        if not self.paged or self.record_bytes * self.experts < 10e9:
+            return False
+        mem = system_memory()
+        cur_active = mx.get_active_memory()
+        cur_exp_bytes = sum(len(p.expert_in) * p.record_bytes for p in self.paged)
+        spine_and_kv = max(0.0, cur_active - cur_exp_bytes)
+        # Safe total GPU budget = our current active RAM + currently available OS RAM - safety headroom
+        safe_budget = min(self._max_ws, max(0, int(cur_active + mem["avail"] - self.headroom_bytes)))
+        mx.set_wired_limit(max(int(safe_budget), 1 << 30))
+        desired_exp_bytes = max(0.0, safe_budget - spine_and_kv - 4e9)
+        tot_exp_bytes = sum(len(p.slot_of) * p.record_bytes for p in self.paged)
+        target_keep = min(self.target_keep, max(self._k0 / self._e0, desired_exp_bytes / max(tot_exp_bytes, 1)))
+        cur_keep = cur_exp_bytes / max(tot_exp_bytes, 1)
+        # Wide hysteresis to ignore normal ±4 GB macOS vm_stat jitter: squish only under real pressure; grow only between turns
+        should_shrink = (mem["avail"] < self.headroom_bytes - 4e9) and (cur_keep - target_keep > 0.025)
+        should_grow = allow_grow and (mem["avail"] > self.headroom_bytes + 12e9) and (target_keep - cur_keep > 0.04)
+        if should_shrink or should_grow:
+            useful = np.stack([p.use for p in self.paged])
+            new_slots = (layer_slots(useful, target_keep, self._k0) if (self.uneven and useful.sum() > 0)
+                         else np.full(len(self.paged), max(self._k0, round(target_keep * self._e0)), dtype=int))
+            for idx, (p, ns) in enumerate(zip(self.paged, new_slots)):
+                p.resize(int(ns))
+                if idx % 8 == 7:
+                    mx.clear_cache()
+            mx.clear_cache()
+            self.effective_keep = sum(len(p.expert_in) for p in self.paged) / max(self.experts, 1)
+            print(f"[memory guard] resized experts {cur_keep:.3f} -> {self.effective_keep:.3f} (OS avail={mem['avail']/1e9:.1f} GB, active={mx.get_active_memory()/1e9:.1f} GB)", flush=True)
+            return True
+        return False
+
+    def file(self, path):
+        """A weight file, opened for reads that bypass the system's file cache."""
+        if path not in self.files:
+            evict(path)
+            self.files[path] = os.open(path, os.O_RDONLY)
+            fcntl.fcntl(self.files[path], fcntl.F_NOCACHE, 1)
+        return self.files[path]
+
+    def remember(self):
+        """Save how useful each expert has been lately: the set the next start begins with."""
+        self.saved.parent.mkdir(parents=True, exist_ok=True)
+        np.save(self.saved, np.stack([p.use for p in self.paged]))
+
+    def calibrate(self, kl_budget=0.05):
+        """One-time ~20s auto-calibration for any MoE model on this Mac:
+        1) Seeds useful.npy across code & math prompts so uneven layer_slots work immediately.
+        2) Measures pure-GPU zero-sync KL vs bar=0.06 and picks the fastest sync_every inside kl_budget.
+        3) Saves runs/store/<model>/profile.json so future Engine(model) starts load pre-tuned."""
+        prompts = [
+            "Write a short Python function to merge two sorted lists and include one assert.",
+            "A store sells apples for $2 each and oranges for $3 each. If Mia buys 7 apples and 5 oranges, how much does she spend in total?",
+        ]
+        def _tok_ids(text):
+            try:
+                ids = self.tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True, enable_thinking=False)
+            except TypeError:
+                ids = self.tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True)
+            return list(ids) if isinstance(ids, list) else list(ids["input_ids"])
+        # 1. Warm router usage across both domains
+        saved_draft, saved_sync = self.draft_model, self.sync_every
+        self.draft_model, self.sync_every = None, 1
+        try:
+            ref_ids, ref_out = None, None
+            for p in prompts:
+                ids = _tok_ids(p)
+                out, _ = self.write(ids, n=48, reuse_prefix=False)
+                ref_ids, ref_out = ids, out
+            self.remember()
+            # 2. Measure exact teacher-forced KL of pure-GPU resident-only vs bar=0.06
+            def _lps(pure_gpu):
+                c = make_prompt_cache(self.model)
+                self._pure_gpu_step = False
+                lps = [np.array(nn.log_softmax(self.model(mx.array([ref_ids]), cache=c)[0, -1].astype(mx.float32)))]
+                for t in ref_out[:-1]:
+                    self._pure_gpu_step = pure_gpu
+                    try:
+                        lps.append(np.array(nn.log_softmax(self.model(mx.array([[t]]), cache=c)[0, -1].astype(mx.float32))))
+                    finally:
+                        self._pure_gpu_step = False
+                return np.stack(lps)
+            lp_ref, lp_gpu = _lps(False), _lps(True)
+            kl = float((np.exp(lp_ref) * (lp_ref - lp_gpu)).sum(-1).mean())
+            agree = float((lp_ref.argmax(-1) == lp_gpu.argmax(-1)).mean())
+            best_sync = 3 if kl <= kl_budget * 0.6 else (2 if kl <= kl_budget else 1)
+            prof = dict(model=self.model_id, bar=round(self.bar, 4), prompt_bar=round(self.prompt_bar, 4),
+                        ahead=self.ahead, sync_every=best_sync, pure_gpu_kl=round(kl, 5), pure_gpu_agree=round(agree, 4),
+                        effective_keep=round(self.effective_keep, 4))
+            self.profile_path.parent.mkdir(parents=True, exist_ok=True)
+            self.profile_path.write_text(json.dumps(prof, indent=2))
+            self.sync_every = best_sync
+            return prof
+        finally:
+            self.draft_model = saved_draft
+            if saved_sync is not None and not self.profile_path.exists():
+                self.sync_every = saved_sync
+
+    def clear_prefix(self):
+        """Drop any cached multi-turn KV prefix from memory."""
+        self._prefix_ids, self._prefix_cache = [], None
+        self._draft_ids, self._draft_cache = [], None
+        mx.clear_cache()
+
+    def _prepare_cache(self, ids, reuse_prefix):
+        if not reuse_prefix or self._prefix_cache is None or not self._prefix_ids:
+            return make_prompt_cache(self.model), 0
+        limit = min(len(self._prefix_ids), max(len(ids) - 1, 0))
+        p = 0
+        while p < limit and self._prefix_ids[p] == ids[p]:
+            p += 1
+        if p == 0:
+            return make_prompt_cache(self.model), 0
+        if p < len(self._prefix_ids):
+            if not all(c.is_trimmable() for c in self._prefix_cache):
+                return make_prompt_cache(self.model), 0
+            drop = len(self._prefix_ids) - p
+            for c in self._prefix_cache:
+                c.trim(drop)
+            self._prefix_ids = self._prefix_ids[:p]
+        for c in self._prefix_cache:
+            if isinstance(c, CompactMLACache):
+                c.top_pages = self.kv_pages
+        return self._prefix_cache, p
+
+    def save_snapshot(self, path):
+        """Save the active KV prefix cache to a single .safetensors NVMe snapshot + JSON metadata."""
+        if self._prefix_cache is None or not self._prefix_ids:
+            raise ValueError("No active KV prefix cache to snapshot. Run a prompt with prefix reuse first.")
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        t0, tensors, kinds = time.perf_counter(), {}, []
+        for i, c in enumerate(self._prefix_cache):
+            if isinstance(c, CompactMLACache):
+                kinds.append("compact")
+                tensors.update(c.export_tensors(f"l{i}"))
+            elif isinstance(c, RotatingKVCache):
+                kinds.append(("rot", c._idx))
+                if c.keys is not None:
+                    tensors[f"l{i}.k"] = c.keys
+                    tensors[f"l{i}.v"] = c.values
+            elif isinstance(c, KVCache):
+                kinds.append("kv")
+                if c.keys is not None and c.offset > 0:
+                    tensors[f"l{i}.k"] = c.keys[:, :, :c.offset, :]
+                    tensors[f"l{i}.v"] = c.values[:, :, :c.offset, :]
+            else:
+                kinds.append("arrays")
+                for j, arr in enumerate(c.cache):
+                    if arr is not None:
+                        tensors[f"l{i}.c{j}"] = arr
+        mx.save_safetensors(str(path), tensors)
+        meta = dict(model=self.model_id, ids=list(self._prefix_ids), offset=len(self._prefix_ids),
+                    kinds=kinds, kv_bits=self._prefix_cache[0].bits if isinstance(self._prefix_cache[0], CompactMLACache) else None,
+                    kv_pages=self.kv_pages)
+        path.with_suffix(".json").write_text(json.dumps(meta))
+        return dict(path=str(path), tokens=len(self._prefix_ids), bytes=path.stat().st_size, seconds=time.perf_counter() - t0)
+
+    def load_snapshot(self, path):
+        """Load a previously saved KV prefix cache directly from NVMe into memory."""
+        path = Path(path)
+        meta = json.loads(path.with_suffix(".json").read_text())
+        if meta["model"] != self.model_id:
+            raise ValueError(f"Snapshot is for {meta['model']}, but {self.model_id} is loaded.")
+        t0, data = time.perf_counter(), mx.load(str(path))
+        cache = make_prompt_cache(self.model)
+        off, bits, pages = int(meta["offset"]), meta.get("kv_bits"), meta.get("kv_pages", self.kv_pages)
+        for i, kind in enumerate(meta["kinds"]):
+            if kind == "compact":
+                cache[i] = CompactMLACache.import_tensors(f"l{i}", data, off, bits=bits or 3, top_pages=pages)
+            elif isinstance(kind, list) and kind[0] == "rot":
+                if f"l{i}.k" in data:
+                    cache[i].keys, cache[i].values, cache[i].offset, cache[i]._idx = data[f"l{i}.k"], data[f"l{i}.v"], off, int(kind[1])
+            elif kind == "kv":
+                if f"l{i}.k" in data:
+                    cache[i].keys, cache[i].values, cache[i].offset = data[f"l{i}.k"], data[f"l{i}.v"], off
+            else:
+                cache[i].cache = [data.get(f"l{i}.c{j}") for j in range(len(cache[i].cache))]
+        mx.eval(list(data.values()))
+        self._prefix_ids, self._prefix_cache = list(meta["ids"]), cache
+        self._draft_ids, self._draft_cache = [], None
+        return dict(path=str(path), tokens=len(self._prefix_ids), bytes=path.stat().st_size, seconds=time.perf_counter() - t0)
+
+    def stream(self, ids, n=256, reuse_prefix=False, temperature=0.0, top_p=1.0, seed=None):
+        """Streaming generator yielding live prefill progress and per-token events with vital stats.
+        Supports both greedy (`temperature=0`) and lossless speculative temperature/top-p sampling."""
+        self.fit_memory()
+        ids = list(ids)
+        temp, top_p = float(temperature), float(top_p)
+        rng = np.random.default_rng(seed) if temp > 0 else None
+        cache, prefix_hit = self._prepare_cache(ids, reuse_prefix)
+        cached_ids = ids[:prefix_hit]
+        stop, out, t0, reads0 = set(self.tok.eos_token_ids), [], time.perf_counter(), self.reads
+        step = lambda *tokens: self.model(mx.array([tokens]), cache=cache)[0, -1]
+        n_pre = max(len(ids) - 1, 0)
+        try:
+            if prefix_hit < n_pre:
+                # Keep the final <=16 prompt tokens (question end + chat-template transition) as a dedicated high-accuracy tail
+                bulk_end = max(prefix_hit, n_pre - 16)
+                for ci, i in enumerate(range(prefix_hit, bulk_end, self.chunk)):
+                    if ci > 0 and ci % 4 == 0:
+                        self.fit_memory(allow_grow=False)
+                    end = min(i + self.chunk, bulk_end)
+                    step(*ids[i:end])
+                    cached_ids.extend(ids[i:end])
+                    yield dict(type="prefill", done=end, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
+                               prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
+                if bulk_end < n_pre:
+                    saved_pbar = self.prompt_bar
+                    self.prompt_bar = min(self.prompt_bar, self.bar)
+                    try:
+                        step(*ids[bulk_end:n_pre])
+                    finally:
+                        self.prompt_bar = saved_pbar
+                    cached_ids.extend(ids[bulk_end:n_pre])
+                    yield dict(type="prefill", done=n_pre, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
+                               prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
+            elif prefix_hit > 0:
+                yield dict(type="prefill", done=n_pre, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0, prompt_gb=0.0)
+            l0_attn = getattr(self._lm_root.model.layers[0], "self_attn", None)
+            if (self.kv_bits is not None and len(ids) > 512 and isinstance(l0_attn, DeepseekV3Attention)
+                    and not isinstance(cache[0], CompactMLACache)):
+                cache = [CompactMLACache.from_kv(c, bits=self.kv_bits, top_pages=self.kv_pages) for c in cache]
+                mx.clear_cache()
+            def _kv_gb():
+                total = 0
+                for c in cache:
+                    nb = getattr(c, "nbytes", None)
+                    if callable(nb):
+                        total += nb()
+                    elif nb is not None:
+                        total += nb
+                    elif hasattr(c, "cache"):
+                        total += sum(a.nbytes for a in c.cache if a is not None)
+                return total / 1e9
+            def _pick(lg):
+                return _sample_from(_probs(lg, temp, top_p), rng) if temp > 0 else lg.argmax().item()
+            logits = step(ids[-1])
+            cached_ids.append(ids[-1])
+            token = _pick(logits)
+            t1, reads1, read_s1, waited1 = time.perf_counter(), self.reads, self.read_seconds, self.waited_for
+            spec_acc = spec_draft = spec_steps = 0
+            # Prepare tiny draft model cache in sync with `cached_ids` when speculative decoding is enabled
+            d_cache = None
+            if self.draft_model is not None and token not in stop and n > 1:
+                if reuse_prefix and self._draft_cache is not None and self._draft_ids == ids[:len(self._draft_ids)]:
+                    d_cache, d_pos = self._draft_cache, len(self._draft_ids)
+                else:
+                    d_cache, d_pos = make_prompt_cache(self.draft_model), 0
+                for di in range(d_pos, len(ids), 512):
+                    self.draft_model(mx.array([ids[di:di + 512]]), cache=d_cache)
+                mx.eval([x for c in d_cache for x in (getattr(c, "cache", None) or [c.keys, c.values]) if x is not None])
+                t1, reads1, read_s1, waited1 = time.perf_counter(), self.reads, self.read_seconds, self.waited_for
+            def _emit_tok(tk):
+                out.append(tk)
+                dt = max(time.perf_counter() - t1, 1e-6)
+                made = len(out)
+                gen = made - 1
+                return dict(type="token", token=tk, text=self.tok.decode([tk]), tokens=made, prefix_hit=prefix_hit,
+                            first_token_seconds=t1 - t0, tokens_per_second=(gen / dt) if gen else 0.0,
+                            MB_per_token=(self.reads - reads1) * (self.record_bytes + self.pad) / max(gen, 1) / 1e6,
+                            read_ms_per_token=1e3 * (self.read_seconds - read_s1) / max(gen, 1),
+                            kv_gb=_kv_gb())
+            if d_cache is not None:
+                # Emit first token, then run lossless speculative draft -> batched verify loop with adaptive K
+                if token not in stop and len(out) < n:
+                    yield _emit_tok(token)
+                spec_step, cur_k = 0, self.draft_k
+                use_margin = self.draft_margin > 0
+                while token not in stop and len(out) < n:
+                    if len(out) % 64 < (self.draft_k_max if use_margin else cur_k) + 1 and len(out) >= 64:
+                        self.fit_memory(allow_grow=False)
+                    k_lim = min(self.draft_k_max if use_margin else cur_k, max(0, n - len(out) - 1))
+                    d_toks, d_probs, d_snaps, dt_tok = [], [], [], token
+                    for j in range(k_lim):
+                        d_lg = self.draft_model(mx.array([[dt_tok]]), cache=d_cache)[0, -1]
+                        stop_draft = False
+                        if temp > 0:
+                            qp = _probs(d_lg, temp, top_p)
+                            dt_tok = _sample_from(qp, rng)
+                            if use_margin and (j + 1) >= self.draft_k_min and qp[dt_tok] < 0.70:
+                                stop_draft = True
+                        else:
+                            qp = None
+                            if use_margin:
+                                top2 = mx.topk(d_lg, 2)
+                                dt_tok = int(d_lg.argmax().item())
+                                mx.eval(top2)
+                                if (j + 1) >= self.draft_k_min and abs(float((top2[0] - top2[1]).item())) < self.draft_margin:
+                                    stop_draft = True
+                            else:
+                                dt_tok = d_lg.argmax().item()
+                        d_snaps.append([(c.offset if isinstance(c, KVCache) else (c[0], c[1])) for c in d_cache])
+                        if dt_tok in stop:
+                            break
+                        d_toks.append(dt_tok)
+                        if qp is not None:
+                            d_probs.append(qp)
+                        if stop_draft:
+                            break
+                    k_act = len(d_toks)
+                    for c in cache:
+                        if not isinstance(c, KVCache):
+                            c._spec_rec = {}
+                    spec_step += 1
+                    spec_steps += 1
+                    self._verifying = True
+                    # Step 1 always syncs with SSD to warm the topic; intermediate steps run pure-GPU zero-sync when sync_every > 1
+                    self._pure_gpu_step = (self.sync_every > 1) and ((spec_step % self.sync_every) != 1)
+                    try:
+                        v_logits = self.model(mx.array([[token] + d_toks]), cache=cache)[0]
+                    finally:
+                        self._verifying = False
+                        self._pure_gpu_step = False
+                    if temp > 0:
+                        m, next_tok = 0, None
+                        for j in range(k_act):
+                            pj = _probs(v_logits[j], temp, top_p)
+                            qj = d_probs[j]
+                            tk = d_toks[j]
+                            if rng.random() < min(1.0, pj[tk] / max(qj[tk], 1e-12)):
+                                m += 1
+                            else:
+                                diff = np.maximum(0.0, pj - qj)
+                                next_tok = _sample_from(diff / diff.sum(), rng) if diff.sum() > 1e-12 else _sample_from(pj, rng)
+                                break
+                        if next_tok is None:
+                            next_tok = _sample_from(_probs(v_logits[k_act], temp, top_p), rng)
+                    else:
+                        preds = v_logits.argmax(-1).tolist()
+                        m = 0
+                        while m < k_act and preds[m] == d_toks[m]:
+                            m += 1
+                        next_tok = preds[m]
+                    spec_acc += m
+                    spec_draft += k_act
+                    # Adaptive draft length fallback when logit-margin horizon is disabled
+                    if (not use_margin) and self.adaptive_k and k_act > 0:
+                        if m == k_act:
+                            cur_k = min(cur_k + 1, 8)
+                        elif m <= 1:
+                            cur_k = max(cur_k - 1, 2)
+                    _rollback_cache(cache, k_act + 1, m + 1)
+                    cached_ids.extend([token] + d_toks[:m])
+                    # Keep draft cache bit-exact with `cached_ids` (O(1) pointer restore on reject, 1-tok catchup on full accept)
+                    if m < len(d_snaps):
+                        for c, sv in zip(d_cache, d_snaps[m]):
+                            if isinstance(c, KVCache):
+                                c.trim(c.offset - sv)
+                            else:
+                                c[0], c[1] = sv
+                    elif k_act > 0:
+                        self.draft_model(mx.array([[d_toks[-1]]]), cache=d_cache)
+                    elif len(d_snaps) == 0:
+                        self.draft_model(mx.array([[token]]), cache=d_cache)
+                    for tk in d_toks[:m]:
+                        if len(out) < n:
+                            yield _emit_tok(tk)
+                    token = next_tok
+                    if token not in stop and len(out) < n:
+                        yield _emit_tok(token)
+            else:
+                decode_step = 0
+                while token not in stop and len(out) < n:
+                    yield _emit_tok(token)
+                    if len(out) < n:
+                        if len(out) % 64 == 0:
+                            self.fit_memory(allow_grow=False)
+                        decode_step += 1
+                        self._pure_gpu_step = (self.sync_every > 1) and ((decode_step % self.sync_every) != 0)
+                        try:
+                            nxt = _pick(step(token))
+                        finally:
+                            self._pure_gpu_step = False
+                        cached_ids.append(token)
+                        token = nxt
+            t2, made = time.perf_counter(), max(len(out), 1)
+            kv_gb = _kv_gb()
+            yield dict(type="done", out=out, stats=dict(
+                tokens=len(out), prefix_hit=prefix_hit, first_token_seconds=t1 - t0, tokens_per_second=made / max(t2 - t1, 1e-6),
+                reads_per_token=(self.reads - reads1) / made, reads_waited_for_per_token=(self.waited_for - waited1) / made,
+                read_ms_per_token=1e3 * (self.read_seconds - read_s1) / made, prompt_reads=reads1 - reads0,
+                MB_per_token=(self.reads - reads1) * (self.record_bytes + self.pad) / made / 1e6, kv_gb=kv_gb,
+                spec_accept=(spec_acc / spec_draft) if spec_draft else None,
+                spec_avg_k=(spec_draft / spec_steps) if spec_steps else None))
+        finally:
+            self._pure_gpu_step = False
+            self._verifying = False
+            if reuse_prefix:
+                self._prefix_ids, self._prefix_cache = cached_ids, cache
+                if d_cache is not None:
+                    self._draft_ids, self._draft_cache = list(cached_ids), d_cache
+
+    def write(self, ids, n=256, reuse_prefix=False, temperature=0.0, top_p=1.0, seed=None):
+        """Generate tokens. Returns the new tokens and vital stats. What is in memory
+        carries over from one call to the next, as it would from one conversation to the next."""
+        for ev in self.stream(ids, n=n, reuse_prefix=reuse_prefix, temperature=temperature, top_p=top_p, seed=seed):
+            if ev["type"] == "done":
+                return ev["out"], ev["stats"]
+
+
+if __name__ == "__main__":
+    engine = Engine(sys.argv[1])
+    ask = [{"role": "user", "content": " ".join(sys.argv[2:]) or "Why is the sky blue? Answer in three sentences."}]
+    tokens, took = engine.write(engine.tok.apply_chat_template(ask, add_generation_prompt=True))
+    print(engine.tok.decode(tokens), took, sep="\n\n")
