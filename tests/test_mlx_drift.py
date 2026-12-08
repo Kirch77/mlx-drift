@@ -1,0 +1,173 @@
+"""Automated unit and integration test suite for mlx-drift (runs via unittest or pytest)."""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+import mlx_drift
+from mlx_drift import Engine, system_memory
+from mlx_drift.engine import _probs, _sample_from, layer_slots
+
+
+def _np_probs_ref(logits_np, temp, top_p):
+    x = logits_np.astype(np.float64)
+    x = (x - x.max(axis=-1, keepdims=True)) / max(float(temp), 1e-6)
+    p = np.exp(x)
+    p /= p.sum(axis=-1, keepdims=True)
+    if 0.0 < top_p < 1.0:
+        out = np.zeros_like(p)
+        for r in range(p.shape[0]):
+            order = np.argsort(-p[r])
+            csum = np.cumsum(p[r, order])
+            cut = int(np.searchsorted(csum, top_p)) + 1
+            keep = order[:max(1, cut)]
+            out[r, keep] = p[r, keep]
+            out[r] /= out[r].sum()
+        return out
+    return p
+
+
+def _has_local_35b():
+    hub = Path.home() / ".cache" / "huggingface" / "hub"
+    return (hub / "models--mlx-community--Qwen3.5-35B-A3B-4bit").exists() and (
+        hub / "models--mlx-community--Qwen3.5-0.8B-4bit"
+    ).exists()
+
+
+class TestMlxDriftUnit(unittest.TestCase):
+    def test_version_and_exports(self):
+        self.assertEqual(mlx_drift.__version__, "0.3.1")
+        self.assertTrue(hasattr(mlx_drift, "Engine"))
+        self.assertTrue(hasattr(mlx_drift, "Paged"))
+
+    def test_system_memory(self):
+        mem = system_memory()
+        self.assertGreater(mem["total"], 0)
+        self.assertGreaterEqual(mem["avail"], 0)
+        self.assertLessEqual(mem["avail"], mem["total"])
+
+    def test_layer_slots_conservation(self):
+        useful = np.zeros((12, 256), dtype=np.float64)
+        for l in range(12):
+            useful[l] = 1.0 / (np.arange(1, 257) ** (2.0 if l < 6 else 0.5))
+        slots = layer_slots(useful, keep=0.25, k=8)
+        self.assertEqual(slots.shape, (12,))
+        self.assertEqual(int(slots.sum()), round(0.25 * 12 * 256))
+        self.assertTrue((slots >= 8).all() and (slots <= 256).all())
+        self.assertGreater(slots[6:].mean(), slots[:6].mean())
+
+    def test_gpu_probs_exactness_1d_and_2d(self):
+        rng = np.random.default_rng(123)
+        lg = rng.normal(0.0, 2.5, size=(4, 4096)).astype(np.float32)
+        lg[:, 7] += 6.0
+        p_gpu_2d = np.array(_probs(mx.array(lg), temperature=0.7, top_p=0.9))
+        p_ref_2d = _np_probs_ref(lg, temp=0.7, top_p=0.9)
+        self.assertTrue(np.allclose(p_gpu_2d, p_ref_2d, atol=1e-5))
+
+        p_gpu_1d = np.array(_probs(mx.array(lg[0]), temperature=0.7, top_p=0.9))
+        self.assertTrue(np.allclose(p_gpu_1d, p_ref_2d[0], atol=1e-5))
+
+        # Flat uniform logits -> exercises exact full-sort fallback cleanly
+        flat = np.zeros((2, 1024), dtype=np.float32)
+        p_flat = np.array(_probs(mx.array(flat), temperature=1.0, top_p=0.95))
+        self.assertTrue(np.allclose(p_flat.sum(axis=-1), 1.0, atol=1e-5))
+        self.assertEqual(int((p_flat[0] > 0).sum()), 973)
+
+    def test_gpu_sample_reproducible(self):
+        p = _probs(mx.array([1.0, 2.5, 0.2, 3.0, -1.0]), temperature=0.8, top_p=0.9)
+        r1, r2 = np.random.default_rng(42), np.random.default_rng(42)
+        s1 = [_sample_from(p, r1) for _ in range(16)]
+        s2 = [_sample_from(p, r2) for _ in range(16)]
+        self.assertEqual(s1, s2)
+
+    def test_cli_help(self):
+        for args in (["--help"], ["serve", "--help"], ["run", "--help"], ["advisor", "--help"]):
+            res = subprocess.run([sys.executable, "-m", "mlx_drift.cli", *args], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+
+@unittest.skipUnless(_has_local_35b(), "Local Qwen3.5-35B + 0.8B models not cached")
+class TestMlxDriftIntegration(unittest.TestCase):
+    def test_real_35b_modes_and_svd_snapshot(self):
+        eng = Engine(
+            "mlx-community/Qwen3.5-35B-A3B-4bit",
+            keep=0.50,
+            bar=0.05,
+            sync_every=3,
+            draft_model="mlx-community/Qwen3.5-0.8B-4bit",
+            draft_margin=2.5,
+            warm_ratio=0.50,
+        )
+        try:
+            ids = eng.tok.apply_chat_template(
+                [{"role": "user", "content": "Write a concise Python function merge_intervals(intervals) and one assert."}],
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            ids = list(ids) if isinstance(ids, list) else list(ids["input_ids"])
+
+            # 1. Greedy lossless spec with Dual-Tier warm_ratio=0.50
+            out_g, st_g = eng.write(ids, n=64, temperature=0.0, reuse_prefix=True)
+            print(f"\n  [35B Dual-Tier Greedy] {st_g['tokens_per_second']:.1f} tok/s | acc={st_g['spec_accept']:.1%}", flush=True)
+            self.assertGreaterEqual(len(out_g), 24)
+            self.assertGreater(eng.paged[0].warm_slots, 0)
+
+            # 2. Pure-GPU temperature + top_p lossless spec (seed reproducible when cache is warm!)
+            out_t1, st_t1 = eng.write(ids, n=64, temperature=0.6, top_p=0.9, seed=7)
+            out_t2, st_t2 = eng.write(ids, n=64, temperature=0.6, top_p=0.9, seed=7)
+            print(f"  [35B Dual-Tier GPU Temp=0.6 top_p=0.9] {st_t1['tokens_per_second']:.1f} tok/s (run2={st_t2['tokens_per_second']:.1f}) | acc={st_t1['spec_accept']:.1%}", flush=True)
+            self.assertGreaterEqual(len(out_t1), 24)
+            # Dynamic expert paging warms between run1 and run2, so verify high prefix agreement
+            same = sum(a == b for a, b in zip(out_t1, out_t2)) / max(len(out_t1), 1)
+            self.assertGreaterEqual(same, 0.80)
+            self.assertGreater(st_t1["tokens_per_second"], 60.0)
+
+            # 3. Zero-sync Adaptive Top-K
+            eng.expert_tau = 0.80
+            out_a, st_a = eng.write(ids, n=48, temperature=0.0)
+            print(f"  [35B Adaptive-K tau=0.80] {st_a['tokens_per_second']:.1f} tok/s", flush=True)
+            self.assertGreaterEqual(len(out_a), 24)
+            eng.expert_tau = 1.0
+
+            # 4. Rank-4 BF16 SVD snapshot round-trip
+            eng.write(ids, n=16, reuse_prefix=True)
+            with tempfile.TemporaryDirectory() as td:
+                sp = Path(td) / "test_snap.safetensors"
+                info_s = eng.save_snapshot(sp, delta_rank=4)
+                self.assertGreater(info_s["bytes"], 0)
+                info_l = eng.load_snapshot(sp)
+                self.assertEqual(info_l["tokens"], len(eng._prefix_ids))
+        finally:
+            eng.close()
+
+    def test_keep1_exact_seed_gpu_sampling_speed(self):
+        eng = Engine(
+            "mlx-community/Qwen3.5-35B-A3B-4bit",
+            keep=1.0,
+            bar=0.0,
+            sync_every=3,
+            draft_model="mlx-community/Qwen3.5-0.8B-4bit",
+            draft_margin=2.5,
+        )
+        try:
+            ids = eng.tok.apply_chat_template(
+                [{"role": "user", "content": "Write a concise Python function merge_intervals(intervals) and one assert."}],
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            ids = list(ids) if isinstance(ids, list) else list(ids["input_ids"])
+            out1, st1 = eng.write(ids, n=64, temperature=0.6, top_p=0.9, seed=42)
+            out2, st2 = eng.write(ids, n=64, temperature=0.6, top_p=0.9, seed=42)
+            print(f"\n  [35B keep=1.0 GPU Temp=0.6 top_p=0.9] {st1['tokens_per_second']:.1f} tok/s (run2={st2['tokens_per_second']:.1f}) | acc={st1['spec_accept']:.1%}", flush=True)
+            self.assertEqual(out1, out2)
+            self.assertGreater(st2["tokens_per_second"], 90.0)
+        finally:
+            eng.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

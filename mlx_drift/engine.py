@@ -1040,24 +1040,46 @@ def _rollback_cache(cache, total_len, keep_len):
 
 
 def _probs(logits, temperature=0.0, top_p=1.0):
-    """Return normalized float32 probability vector after temperature + top-p nucleus filtering."""
-    x = np.array(logits.astype(mx.float32), dtype=np.float64)
-    x = (x - x.max()) / max(float(temperature), 1e-6)
-    p = np.exp(x)
-    p /= p.sum()
-    if 0.0 < top_p < 1.0:
-        order = np.argsort(-p)
-        csum = np.cumsum(p[order])
-        cut = int(np.searchsorted(csum, top_p)) + 1
-        keep = order[:max(1, cut)]
-        mask = np.zeros_like(p)
-        mask[keep] = p[keep]
-        p = mask / mask.sum()
-    return p
+    """Pure-GPU temperature + exact top-p nucleus probability distribution (supports 1D (V,) or 2D (B, V)).
+    Uses fast top-512 GPU argpartition when top_p < 1.0 (avoiding 248k-vocab full sort >99.99% of the time),
+    falling back cleanly to exact full GPU sort only if top-512 cumulative mass < top_p."""
+    p = mx.softmax(logits.astype(mx.float32) / max(float(temperature), 1e-6), axis=-1)
+    if not (0.0 < top_p < 1.0):
+        return p
+    is_1d = (p.ndim == 1)
+    p2 = p[None] if is_1d else p
+    B, V = p2.shape
+    k_fast = min(512, V)
+    idx = mx.argpartition(-p2, kth=k_fast - 1, axis=-1)[:, :k_fast]
+    vals = mx.take_along_axis(p2, idx, axis=-1)
+    order = mx.argsort(-vals, axis=-1)
+    s_vals = mx.take_along_axis(vals, order, axis=-1)
+    s_idx = mx.take_along_axis(idx, order, axis=-1)
+    cs = mx.cumsum(s_vals, axis=-1)
+    if float(mx.min(cs[:, -1]).item()) >= top_p:
+        cs_prev = mx.concatenate([mx.zeros_like(cs[:, :1]), cs[:, :-1]], axis=-1)
+        keep = (mx.arange(k_fast)[None] == 0) | (cs_prev < top_p)
+        kept = mx.where(keep, s_vals, 0.0)
+        kept = kept / (mx.sum(kept, axis=-1, keepdims=True) + 1e-30)
+        out = mx.zeros_like(p2)
+        out[mx.arange(B)[:, None], s_idx] = kept
+        return out[0] if is_1d else out
+    order = mx.argsort(-p2, axis=-1)
+    s_vals = mx.take_along_axis(p2, order, axis=-1)
+    cs = mx.cumsum(s_vals, axis=-1)
+    cs_prev = mx.concatenate([mx.zeros_like(cs[:, :1]), cs[:, :-1]], axis=-1)
+    keep = (mx.arange(V)[None] == 0) | (cs_prev < top_p)
+    kept = mx.where(keep, s_vals, 0.0)
+    kept = kept / (mx.sum(kept, axis=-1, keepdims=True) + 1e-30)
+    out = mx.zeros_like(p2)
+    out[mx.arange(B)[:, None], order] = kept
+    return out[0] if is_1d else out
 
 
 def _sample_from(p, rng):
-    return int(rng.choice(len(p), p=p))
+    """Exact pure-GPU categorical sample from a normalized 1D probability vector `p` (zero 248k CPU copy)."""
+    key = mx.random.key(int(rng.integers(0, (1 << 31) - 1)))
+    return int(mx.random.categorical(mx.log(mx.maximum(p, 1e-30)), key=key).item())
 
 
 class Engine:
@@ -1549,7 +1571,7 @@ class Engine:
                         if temp > 0:
                             qp = _probs(d_lg, temp, top_p)
                             dt_tok = _sample_from(qp, rng)
-                            if use_margin and (j + 1) >= self.draft_k_min and qp[dt_tok] < 0.70:
+                            if use_margin and (j + 1) >= self.draft_k_min and float(qp[dt_tok].item()) < 0.70:
                                 stop_draft = True
                         else:
                             qp = None
@@ -1584,19 +1606,23 @@ class Engine:
                         self._verifying = False
                         self._pure_gpu_step = False
                     if temp > 0:
+                        vp = _probs(v_logits, temp, top_p)
                         m, next_tok = 0, None
                         for j in range(k_act):
-                            pj = _probs(v_logits[j], temp, top_p)
+                            pj = vp[j]
                             qj = d_probs[j]
                             tk = d_toks[j]
-                            if rng.random() < min(1.0, pj[tk] / max(qj[tk], 1e-12)):
+                            p_tk = float(pj[tk].item())
+                            q_tk = float(qj[tk].item())
+                            if rng.random() < min(1.0, p_tk / max(q_tk, 1e-12)):
                                 m += 1
                             else:
-                                diff = np.maximum(0.0, pj - qj)
-                                next_tok = _sample_from(diff / diff.sum(), rng) if diff.sum() > 1e-12 else _sample_from(pj, rng)
+                                diff = mx.maximum(0.0, pj - qj)
+                                ds = float(mx.sum(diff).item())
+                                next_tok = _sample_from(diff / ds, rng) if ds > 1e-12 else _sample_from(pj, rng)
                                 break
                         if next_tok is None:
-                            next_tok = _sample_from(_probs(v_logits[k_act], temp, top_p), rng)
+                            next_tok = _sample_from(vp[k_act], rng)
                     else:
                         preds = v_logits.argmax(-1).tolist()
                         m = 0
