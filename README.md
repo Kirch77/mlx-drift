@@ -26,7 +26,7 @@ Built as a lightweight (~1,100-line) Python/MLX layer on top of `mlx-lm` with an
 ### 1. Install (Apple Silicon Mac, Python 3.10+)
 
 ```bash
-git clone <your-repo-url> mlx-drift
+git clone https://github.com/Kirch77/mlx-drift.git
 cd mlx-drift
 pip install -e .
 ```

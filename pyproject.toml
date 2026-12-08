@@ -8,6 +8,7 @@ version = "0.3.1"
 description = "Run 200B-1T+ MoE LLMs directly from Apple Silicon NVMe SSD at 35-45+ tok/s with dynamic RAM squishing, logit-margin speculative horizon, and adaptive Top-K."
 readme = "README.md"
 license = {text = "MIT"}
+authors = [{name = "Rylan Kirchmair"}]
 requires-python = ">=3.10"
 dependencies = [
     "mlx>=0.24.0",
@@ -15,6 +16,10 @@ dependencies = [
     "numpy>=1.26.0",
     "huggingface-hub>=0.25.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Kirch77/mlx-drift"
+Repository = "https://github.com/Kirch77/mlx-drift"
 
 [project.scripts]
 mlx-drift = "mlx_drift.cli:main"
