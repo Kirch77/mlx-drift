@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mlx-drift"
-version = "0.2.0"
+version = "0.2.1"
 description = "Run 200B-1T+ MoE LLMs directly from Apple Silicon NVMe SSD at 35-45+ tok/s with dynamic RAM squishing, logit-margin speculative horizon, and adaptive Top-K."
 readme = "README.md"
 license = {text = "MIT"}
