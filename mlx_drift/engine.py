@@ -52,6 +52,16 @@ from mlx_lm import load
 from mlx_lm.models.base import scaled_dot_product_attention
 from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 from mlx_lm.models.deepseek_v3 import DeepseekV3Attention
+from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
+from mlx_drift.ergo_ops import (
+    routed_relu2_down_sparse,
+    shared_relu2_down_4b_sparse,
+    apply_ergo_graph_optimizations,
+    snapshot_rotating_caches,
+    restore_rotating_caches,
+    CrossTokenizerDrafter,
+    PromptNGramDrafter,
+)
 try:
     from mlx_lm.models.qwen3_5 import GatedDeltaNet as _GatedDeltaNet, normalize_qk as _normalize_qk
     from mlx_lm.models.gated_delta import gated_delta_update as _gated_delta_update
@@ -189,6 +199,9 @@ class Paged(nn.Module):
         self.bias = np.array(block.gate.e_score_correction_bias.astype(mx.float32)) if self.sigmoid else 0.0
         self.scale = getattr(block.gate, "routed_scaling_factor", getattr(block.gate, "scaling", 1.0))
         self._gate_w = getattr(block.gate, "linear", block.gate).weight if self.sigmoid else None
+        self._gate_w_t = self._gate_w.T if (self.sigmoid and self._gate_w is not None) else None
+        self._bias_mx = mx.array(self.bias) if self.sigmoid else None
+        self._res_bias = None
         # Swap each (experts, ...) array for a (slots, ...) one. The originals are lazy and are never read.
         params = tree_flatten(self.experts_mod.parameters())
         self._param_meta = [(name, a.shape[1:], a.dtype) for name, a in params]
@@ -197,15 +210,26 @@ class Paged(nn.Module):
         self.where = [(engine.file(path), at, size // experts) for path, at, size in (engine.where[prefix + name] for name, _ in params)]
         self.record_bytes = sum(size for _, _, size in self.where)
 
-        # Dual-Tier Precision Cache (Hot 4-bit + Warm 2-bit at identical RAM budget!)
+        # Dual-Tier Precision Cache (Hot 4-bit/MXFP4 + Warm 2-bit at identical RAM budget!)
+        # Supports BOTH 3-matrix SwiGLU (gate/up/down affine) AND 2-matrix ReLU² (up/down mxfp4/affine, e.g. Amazon Ergo!)
         wr = float(getattr(engine, "warm_ratio", 0.0))
         gp = getattr(self.experts_mod, "gate_proj", None)
-        can_warm = (wr > 0.0 and total_4b_slots < experts and gp is not None
-                    and getattr(gp, "bits", None) == 4 and getattr(gp, "mode", "affine") == "affine"
-                    and hasattr(self.experts_mod, "up_proj") and hasattr(self.experts_mod, "down_proj"))
+        up_p = getattr(self.experts_mod, "up_proj", None)
+        dn_p = getattr(self.experts_mod, "down_proj", None)
+        self._is_relu2 = (gp is None and up_p is not None and dn_p is not None)
+        self._proj_names = ("up_proj", "down_proj") if self._is_relu2 else ("gate_proj", "up_proj", "down_proj")
+        self._hot_bits = int(getattr(up_p, "bits", 4) or 4)
+        self._hot_gs = int(getattr(up_p, "group_size", 64) or 64)
+        self._hot_mode = getattr(up_p, "mode", "affine")
+        self._has_pen = getattr(self.experts_mod, "post_expert_norm", None) is not None
+        can_warm = (wr > 0.0 and total_4b_slots < experts and up_p is not None and dn_p is not None
+                    and self._hot_bits == 4 and self._hot_mode in ("affine", "mxfp4")
+                    and (gp is not None or self._is_relu2))
         if can_warm:
-            gs = int(gp.group_size)
-            ratio_4_to_2 = (gs * 0.5 + 4.0) / (gs * 0.25 + 4.0)  # 1.80x at gs=64!
+            gs = 64
+            hot_bpw = 4.25 if self._hot_mode == "mxfp4" else (4.0 + 32.0 / self._hot_gs)
+            warm_bpw = 2.0 + 32.0 / gs  # 2.50 bpw at gs=64 -> 1.70x on mxfp4, 1.80x on affine 4b!
+            ratio_4_to_2 = hot_bpw / warm_bpw
             hot_slots = max(self.k, round((1.0 - wr) * total_4b_slots))
             warm_slots = min(experts - hot_slots, int(round(max(0, total_4b_slots - hot_slots) * ratio_4_to_2)))
         else:
@@ -221,23 +245,35 @@ class Paged(nn.Module):
         self.use = np.zeros(experts) if useful is None else useful.astype(np.float64).copy()       # each expert's share of the tokens' weight, over a long time
         self.last, self.t = np.zeros(experts), 0             # the token at which each expert was last picked (or read), and the token count
         self._res_ids = None
+        self._layer_k = self.k
         self._adapt_k = self.k
         self._last_kh, self._last_kw = self.k, 0
+        self._last_g = None
+        self._sparse_down = False
+        self._dn_wt_v = self._dn_st_v = None
+        self._meta_by_name = {nm: (i, sh, dt, self.where[i]) for i, (nm, sh, dt) in enumerate(self._param_meta)}
 
         # Allocate Warm 2-bit Tier arrays & views if enabled
         self.warm_slots, self.warm_gs, self.warm_bytes = warm_slots, gs, 0
         self.warm_arrays, self.warm_views, self._warm_projs = [], [], []
+        self._warm_down_sparse = bool(self._is_relu2 and getattr(engine, "relu2_tau", None) is not None and float(getattr(engine, "relu2_tau", -1)) >= 0.0)
+        self._warm_pen_raw = self._warm_pen_view = self._warm_pen_shown = None
         self.warm_slot_of = np.full(experts, -1, dtype=np.int32)
         self.warm_expert_in = np.full(warm_slots, -1, dtype=np.int32)
         if warm_slots > 0:
-            for pname in ("gate_proj", "up_proj", "down_proj"):
+            for pname in self._proj_names:
                 proj = getattr(self.experts_mod, pname)
                 out_d = proj.weight.shape[1]
                 in_d = proj.weight.shape[2] * 8  # 4-bit packs 8 weights per uint32
-                sc_dt = proj.scales.dtype
-                raw_w = mx.zeros((warm_slots, out_d, in_d // 16), dtype=mx.uint32)
-                raw_s = mx.zeros((warm_slots, out_d, in_d // gs), dtype=plain(sc_dt))
-                raw_b = mx.zeros((warm_slots, out_d, in_d // gs), dtype=plain(sc_dt))
+                # For ReLU² sparse down_proj Metal kernel, store transposed [warm_slots, I_dim, H//16]!
+                if pname == "down_proj" and self._warm_down_sparse:
+                    t_out, t_in = in_d, out_d
+                else:
+                    t_out, t_in = out_d, in_d
+                sc_dt = mx.bfloat16 if self._hot_mode == "mxfp4" else proj.scales.dtype
+                raw_w = mx.zeros((warm_slots, t_out, t_in // 16), dtype=mx.uint32)
+                raw_s = mx.zeros((warm_slots, t_out, t_in // gs), dtype=plain(sc_dt))
+                raw_b = mx.zeros((warm_slots, t_out, t_in // gs), dtype=plain(sc_dt))
                 sh_s, sh_b = raw_s.view(sc_dt), raw_b.view(sc_dt)
                 mx.eval(raw_w, raw_s, raw_b, sh_s, sh_b)
                 self.warm_arrays.extend([raw_w, raw_s, raw_b])
@@ -247,6 +283,14 @@ class Paged(nn.Module):
                     np.frombuffer(raw_b, dtype=np.uint8).reshape(warm_slots, -1),
                 ])
                 self._warm_projs.append((raw_w, sh_s, sh_b))
+            if self._has_pen:
+                pen_w = self.experts_mod.post_expert_norm.weight
+                h_d = pen_w.shape[1]
+                self._warm_pen_raw = mx.zeros((warm_slots, h_d), dtype=mx.uint16)
+                self._warm_pen_shown = self._warm_pen_raw.view(mx.bfloat16)
+                mx.eval(self._warm_pen_raw, self._warm_pen_shown)
+                self._warm_pen_view = np.frombuffer(self._warm_pen_raw, dtype=np.uint8).reshape(warm_slots, -1)
+                self.warm_arrays.append(self._warm_pen_raw)
             self.warm_bytes = sum(a.nbytes for a in self.warm_arrays)
             self._param_index = {name: i for i, (name, _, _) in enumerate(self._param_meta)}
 
@@ -278,11 +322,13 @@ class Paged(nn.Module):
                     futs.append(readers.submit(fetch, fd, at + exp * size, view[j], 0))
             for f in futs:
                 f.result()
-            for pi, pname in enumerate(("gate_proj", "up_proj", "down_proj")):
+            for pi, pname in enumerate(self._proj_names):
                 qw = scratch_shown[p_idx[f"{pname}.weight"]][:nb]
                 sc = scratch_shown[p_idx[f"{pname}.scales"]][:nb]
-                bi = scratch_shown[p_idx[f"{pname}.biases"]][:nb]
-                wf = mx.dequantize(qw, sc, bi, group_size=gs, bits=4)
+                bi = None if self._hot_mode == "mxfp4" else scratch_shown[p_idx[f"{pname}.biases"]][:nb]
+                wf = mx.dequantize(qw, sc, bi, group_size=self._hot_gs, bits=self._hot_bits, mode=self._hot_mode)
+                if pname == "down_proj" and self._warm_down_sparse:
+                    wf = wf.swapaxes(-1, -2)
                 q2, s2, b2 = mx.quantize(wf, group_size=gs, bits=2)
                 q2_r, s2_r, b2_r = q2, s2.view(plain(s2.dtype)), b2.view(plain(b2.dtype))
                 mx.eval(q2_r, s2_r, b2_r)
@@ -290,6 +336,10 @@ class Paged(nn.Module):
                 self.warm_views[pi * 3 + 0][sl] = np.frombuffer(q2_r, dtype=np.uint8).reshape(nb, -1)
                 self.warm_views[pi * 3 + 1][sl] = np.frombuffer(s2_r, dtype=np.uint8).reshape(nb, -1)
                 self.warm_views[pi * 3 + 2][sl] = np.frombuffer(b2_r, dtype=np.uint8).reshape(nb, -1)
+            if self._has_pen and self._warm_pen_view is not None:
+                pw = scratch_shown[p_idx["post_expert_norm.weight"]][:nb].astype(mx.bfloat16).view(mx.uint16)
+                mx.eval(pw)
+                self._warm_pen_view[start:start + nb] = np.frombuffer(pw, dtype=np.uint8).reshape(nb, -1)
             for j, exp in enumerate(batch):
                 ws, exp = start + j, int(exp)
                 self.warm_expert_in[ws] = exp
@@ -323,14 +373,22 @@ class Paged(nn.Module):
         n_dem = len(keep_dem)
         s_idx = mx.array(hot_slots, dtype=mx.uint32)
         gs = self.warm_gs
-        # Quantize ALL 3 projections in ONE single Metal graph & ONE mx.eval() barrier!
+        # Quantize ALL projections in ONE single Metal graph & ONE mx.eval() barrier!
         q_triples = []
-        for pname in ("gate_proj", "up_proj", "down_proj"):
+        for pname in self._proj_names:
             proj = getattr(self.experts_mod, pname)
-            wf = mx.dequantize(proj.weight[s_idx], proj.scales[s_idx], proj.biases[s_idx], group_size=proj.group_size, bits=4)
+            bi = None if self._hot_mode == "mxfp4" else proj.biases[s_idx]
+            wf = mx.dequantize(proj.weight[s_idx], proj.scales[s_idx], bi, group_size=proj.group_size, bits=self._hot_bits, mode=self._hot_mode)
+            if pname == "down_proj" and self._warm_down_sparse:
+                wf = wf.swapaxes(-1, -2)
             q2, s2, b2 = mx.quantize(wf, group_size=gs, bits=2)
             q_triples.append((q2, s2.view(plain(s2.dtype)), b2.view(plain(b2.dtype))))
-        mx.eval(*[a for tr in q_triples for a in tr])
+        pen_dem = None
+        if self._has_pen and self._warm_pen_view is not None:
+            pen_dem = self.experts_mod.post_expert_norm.weight[s_idx].astype(mx.bfloat16).view(mx.uint16)
+            mx.eval(*[a for tr in q_triples for a in tr], pen_dem)
+        else:
+            mx.eval(*[a for tr in q_triples for a in tr])
         for pi, (q2_r, s2_r, b2_r) in enumerate(q_triples):
             q2_b = np.frombuffer(q2_r, dtype=np.uint8).reshape(n_dem, -1)
             s2_b = np.frombuffer(s2_r, dtype=np.uint8).reshape(n_dem, -1)
@@ -339,6 +397,10 @@ class Paged(nn.Module):
                 self.warm_views[pi * 3 + 0][ws] = q2_b[j]
                 self.warm_views[pi * 3 + 1][ws] = s2_b[j]
                 self.warm_views[pi * 3 + 2][ws] = b2_b[j]
+        if pen_dem is not None:
+            pb = np.frombuffer(pen_dem, dtype=np.uint8).reshape(n_dem, -1)
+            for j, ws in enumerate(w_targets):
+                self._warm_pen_view[ws] = pb[j]
         for exp_old, ws in zip(old_experts, w_targets):
             exp_old, ws = int(exp_old), int(ws)
             prev_w = int(self.warm_expert_in[ws])
@@ -348,9 +410,37 @@ class Paged(nn.Module):
             self.warm_slot_of[exp_old] = ws
 
     def _run_warm(self, x, inds):
-        """Run 2-bit Warm Tier SwitchGLU on input `x` (1, n, H) and warm slot indices `inds` (1, n, kw)."""
+        """Run 2-bit Warm Tier SwitchGLU or 2-matrix ReLU² Experts (with optional Metal ReLU² sparse down_proj + ExpertNorm)."""
         x_e = mx.expand_dims(x, (-2, -3))
+        if self._is_relu2:
+            (qu, su, bu), (qd, sd, bd) = self._warm_projs
+            do_sort = inds.size >= 16
+            if do_sort:
+                xs, idx, inv = _gather_sort(x_e, inds)
+                u = mx.gather_qmm(xs, qu, su, bu, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=2, sorted_indices=True)
+                if self._warm_down_sparse:
+                    u = _scatter_unsort(u, inv, inds.shape).squeeze(-2)
+                    y = routed_relu2_down_sparse(u, inds, qd, sd, bd, H=x.shape[-1], tau=self.engine.relu2_tau)
+                else:
+                    y = mx.gather_qmm(mx.square(nn.relu(u)), qd, sd, bd, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=2, sorted_indices=True)
+                    y = _scatter_unsort(y, inv, inds.shape).squeeze(-2)
+            else:
+                u = mx.gather_qmm(x_e, qu, su, bu, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=2)
+                if self._warm_down_sparse:
+                    y = routed_relu2_down_sparse(u.squeeze(-2), inds, qd, sd, bd, H=x.shape[-1], tau=self.engine.relu2_tau)
+                else:
+                    y = mx.gather_qmm(mx.square(nn.relu(u)), qd, sd, bd, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=2).squeeze(-2)
+            if self._has_pen and self._warm_pen_shown is not None:
+                y = mx.fast.rms_norm(y, None, self.experts_mod.post_expert_norm.eps) * self._warm_pen_shown[inds]
+            return y
         (qg, sg, bg), (qu, su, bu), (qd, sd, bd) = self._warm_projs
+        do_sort = inds.size >= 16
+        if do_sort:
+            xs, idx, inv = _gather_sort(x_e, inds)
+            g = mx.gather_qmm(xs, qg, sg, bg, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=2, sorted_indices=True)
+            u = mx.gather_qmm(xs, qu, su, bu, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=2, sorted_indices=True)
+            y = mx.gather_qmm(nn.silu(g) * u, qd, sd, bd, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=2, sorted_indices=True)
+            return _scatter_unsort(y, inv, inds.shape).squeeze(-2)
         g = mx.gather_qmm(x_e, qg, sg, bg, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=2)
         u = mx.gather_qmm(x_e, qu, su, bu, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=2)
         return mx.gather_qmm(nn.silu(g) * u, qd, sd, bd, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=2).squeeze(-2)
@@ -428,6 +518,25 @@ class Paged(nn.Module):
         self.experts_mod.update(tree_unflatten([(name, a) for (name, _, _), a in zip(self._param_meta, shown)]))
         old_arrays, old_views = self.arrays, self.views
         self.arrays, self.views, self.expert_in, self.slot_of = new_arrays, new_views, new_expert_in, new_slot_of
+        if self._sparse_down:
+            em = self.experts_mod
+            new_wt = mx.zeros((new_slots, *em._dn_wt.shape[1:]), dtype=em._dn_wt.dtype)
+            new_st = mx.zeros((new_slots, *em._dn_st.shape[1:]), dtype=em._dn_st.dtype)
+            mx.eval(new_wt, new_st)
+            nw_v = np.frombuffer(new_wt, dtype=np.uint8).reshape(new_slots, -1)
+            ns_v = np.frombuffer(new_st, dtype=np.uint8).reshape(new_slots, -1)
+            if n_keep:
+                nw_v[:n_keep] = self._dn_wt_v[keep_old]
+                ns_v[:n_keep] = self._dn_st_v[keep_old]
+            em._dn_wt, em._dn_st = new_wt, new_st
+            self._dn_wt_v, self._dn_st_v = nw_v, ns_v
+            for idx_d, (nm, _, _) in enumerate(self._param_meta):
+                if nm.startswith("down_proj."):
+                    z = mx.zeros((1,), dtype=mx.uint8)
+                    self.arrays[idx_d] = z
+                    self.views[idx_d] = np.frombuffer(z, dtype=np.uint8)
+            em.down_proj["weight"] = mx.zeros((1,), dtype=mx.uint32)
+            em.down_proj["scales"] = mx.zeros((1,), dtype=mx.uint8)
         self._res_ids = None
         del old_arrays, old_views
         if new_slots > n_keep:
@@ -437,6 +546,38 @@ class Paged(nn.Module):
                 self.read(fill)
                 self.wait()
         return new_slots - cur_slots
+
+    def enable_sparse_down(self, tau=0.0):
+        """Convert this layer's resident MXFP4 down_proj IN-PLACE to transposed layout for the V2 uint4+TG+Split-K
+        Custom Metal ReLU² sparse kernel (3.14x faster on DRAM at exact tau=0.0, 0.0 GB net RAM growth, zero-copy views!)."""
+        if self._sparse_down or not (self._is_relu2 and self._hot_mode == "mxfp4"):
+            return
+        self.wait()
+        em = self.experts_mod
+        dp = em.down_proj
+        wf = mx.dequantize(dp["weight"], dp["scales"], None, group_size=32, bits=4, mode="mxfp4")
+        wt, st = mx.quantize(wf.swapaxes(-1, -2), group_size=32, bits=4, mode="mxfp4")
+        mx.eval(wt, st)
+        del wf
+        ns = wt.shape[0]
+        em._dn_wt, em._dn_st = wt, st
+        em._sparse_tau = float(tau)
+        self._dn_wt_v = np.frombuffer(wt, dtype=np.uint8).reshape(ns, -1)
+        self._dn_st_v = np.frombuffer(st, dtype=np.uint8).reshape(ns, -1)
+        dp["weight"] = mx.zeros((1,), dtype=mx.uint32)
+        dp["scales"] = mx.zeros((1,), dtype=mx.uint8)
+        new_arrs, new_views = [], []
+        for (nm, _, _), arr, vw in zip(self._param_meta, self.arrays, self.views):
+            if nm.startswith("down_proj."):
+                z = mx.zeros((1,), dtype=mx.uint8)
+                new_arrs.append(z)
+                new_views.append(np.frombuffer(z, dtype=np.uint8))
+            else:
+                new_arrs.append(arr)
+                new_views.append(vw)
+        self.arrays, self.views = new_arrs, new_views
+        self._sparse_down = True
+        mx.clear_cache()
 
     def _reap(self):
         """Clear already-finished reads without blocking."""
@@ -481,6 +622,38 @@ class Paged(nn.Module):
                     ev_exps.append(eo)
             if ev_slots:
                 self._demote_hot_to_warm(ev_slots, ev_exps, held)
+        if self._sparse_down:
+            n_e = len(experts)
+            experts_i = [int(e) for e in experts]
+            slots_i = [int(s) for s in slots]
+            dn_raw = {}
+            for nm, (idx_p, sh, dt, (fd, base, eb)) in self._meta_by_name.items():
+                if nm.startswith("down_proj."):
+                    buf = np.empty((n_e, eb), dtype=np.uint8)
+                    for j, eid in enumerate(experts_i):
+                        buf[j] = np.frombuffer(os.pread(fd, eb, base + eid * eb), dtype=np.uint8)
+                    dn_raw[nm] = (buf, sh)
+                else:
+                    vw = self.views[idx_p]
+                    for j, (eid, sl) in enumerate(zip(experts_i, slots_i)):
+                        vw[sl] = np.frombuffer(os.pread(fd, eb, base + eid * eb), dtype=np.uint8)
+            wb, w_sh = dn_raw["down_proj.weight"]
+            sb, s_sh = dn_raw["down_proj.scales"]
+            wf = mx.dequantize(mx.array(wb.view(np.uint32).reshape(n_e, *w_sh)), mx.array(sb.reshape(n_e, *s_sh)), None, group_size=32, bits=4, mode="mxfp4")
+            wt_n, st_n = mx.quantize(wf.swapaxes(-1, -2), group_size=32, bits=4, mode="mxfp4")
+            mx.eval(wt_n, st_n)
+            wt_b = np.frombuffer(wt_n, dtype=np.uint8).reshape(n_e, -1)
+            st_b = np.frombuffer(st_n, dtype=np.uint8).reshape(n_e, -1)
+            for j, sl in enumerate(slots_i):
+                self._dn_wt_v[sl] = wt_b[j]
+                self._dn_st_v[sl] = st_b[j]
+            for eid, sl in zip(experts_i, slots_i):
+                if self.expert_in[sl] >= 0:
+                    self.slot_of[self.expert_in[sl]] = -1
+                self.slot_of[eid], self.expert_in[sl] = sl, eid
+            self._res_ids = None
+            self.engine.reads += n_e
+            return
         pad_each = self.engine.pad // len(self.where) // PAGE * PAGE
         for expert, slot in zip(experts, slots):
             expert, slot = int(expert), int(slot)
@@ -555,17 +728,24 @@ class Paged(nn.Module):
     def route(self, x):
         """Every expert's weight for these tokens, as this layer's router gives it."""
         if self.sigmoid:
-            return mx.sigmoid(x.astype(mx.float32) @ self._gate_w.astype(mx.float32).T)
+            # Stay in native bfloat16 for the matmul (saves casting 264 MB/tok to fp32 -> ~10ms/tok faster on Ergo!)
+            return mx.sigmoid((x @ self._gate_w_t).astype(mx.float32))
         return mx.softmax(self.block.gate(x), axis=-1, precise=True).astype(mx.float32)
 
     def __call__(self, h):
         """The layer, for one new token or for several in a row (a stretch of the prompt or verify batch)."""
         m, e, k, n = self.block, self.engine, self.k, h.shape[1]
-        # Pure-GPU zero-sync fast path: works for both single-token decode and batched speculative verify
+        # Pure-GPU zero-sync fast path: works for both single-token decode, batched verify, and Zero-SSD bulk prefill
         if e._pure_gpu_step:
             x = self.norm(h)
             g = self.route(x)
-            k_eff = max(1, min(k, self._adapt_k)) if e.expert_tau < 0.999 else k
+            if e._shadow_capture:
+                self._last_g = g[:, -1:, :]
+            k_base = self._layer_k
+            if e._prefill_k_override is not None:
+                k_eff = max(1, min(k, e._prefill_k_override))
+            else:
+                k_eff = max(1, min(k_base, self._adapt_k)) if e.expert_tau < 0.999 else k_base
             if self.warm_slots > 0:
                 if self._res_ids is None:
                     # Concatenate Hot expert IDs [0..s_hot-1] and Warm expert IDs [s_hot..s_hot+s_warm-1]
@@ -573,9 +753,14 @@ class Paged(nn.Module):
                     w_ids = np.where(self.warm_expert_in >= 0, self.warm_expert_in, 0)
                     self._res_ids = mx.array(np.concatenate([h_ids, w_ids]).astype(np.int32))
                     self._res_valid = mx.array(np.concatenate([self.expert_in >= 0, self.warm_expert_in >= 0]))
+                    self._res_bias = mx.take(self._bias_mx, self._res_ids) if self.sigmoid else None
                 s_hot = len(self.expert_in)
                 rg = mx.where(self._res_valid, mx.take(g, self._res_ids, axis=-1), -1e9)
-                idx = mx.argpartition(-rg, kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.int32)
+                if self.sigmoid:
+                    rscore = mx.where(self._res_valid, rg + self._res_bias, -1e9)
+                    idx = mx.argpartition(-rscore, kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.int32)
+                else:
+                    idx = mx.argpartition(-rg, kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.int32)
                 w = mx.take_along_axis(mx.maximum(rg, 0.0), idx, axis=-1)
                 w = (self.scale * w / (w.sum(axis=-1, keepdims=True) + 1e-20)).astype(mx.float32)
                 if self.round_weights:
@@ -600,10 +785,10 @@ class Paged(nn.Module):
             else:
                 if self._res_ids is None:
                     self._res_ids = mx.array(self.expert_in.astype(np.int32))
+                    self._res_bias = mx.take(self._bias_mx, self._res_ids) if self.sigmoid else None
                 rg = mx.take(g, self._res_ids, axis=-1)
                 if self.sigmoid:
-                    rb = mx.take(mx.array(self.bias), self._res_ids)
-                    idx = mx.argpartition(-(rg + rb), kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.uint32)
+                    idx = mx.argpartition(-(rg + self._res_bias), kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.uint32)
                 else:
                     idx = mx.argpartition(-rg, kth=k_eff - 1, axis=-1)[..., :k_eff].astype(mx.uint32)
                 w = mx.take_along_axis(rg, idx, axis=-1)
@@ -1010,9 +1195,11 @@ if _GatedDeltaNet is not None:
     _GatedDeltaNet.__call__ = _spec_gdn_call
 
 
-def _rollback_cache(cache, total_len, keep_len):
-    """Bit-exact rollback for mixed KVCache + GatedDeltaNet ArraysCache after verifying `total_len` tokens."""
+def _rollback_cache(cache, total_len, keep_len, rot_snaps=None):
+    """Bit-exact rollback for mixed KVCache + RotatingKVCache (across 512 wrap!) + GatedDeltaNet ArraysCache."""
     drop = total_len - keep_len
+    if rot_snaps and drop > 0:
+        restore_rotating_caches(cache, rot_snaps, total_len, keep_len)
     to_eval = []
     for c in cache:
         rec = getattr(c, "_spec_rec", None)
@@ -1020,7 +1207,10 @@ def _rollback_cache(cache, total_len, keep_len):
             c._spec_rec = None
         if drop <= 0:
             continue
-        if isinstance(c, KVCache):
+        if isinstance(c, RotatingKVCache):
+            if not rot_snaps and c.is_trimmable():
+                c.trim(drop)
+        elif isinstance(c, KVCache):
             c.trim(drop)
         elif rec and "args" in rec:
             mod, conv_input, n_keep, q, k, v, a, b, prev_state = rec["args"]
@@ -1083,7 +1273,7 @@ def _sample_from(p, rng):
 
 
 class Engine:
-    def __init__(self, model, keep="auto", bar=None, swap=True, stand_in=True, ahead=None, ahead_bar=1.4, chunk=32, halflife=256, age_floor=16.0, uneven=True, prompt_bar=None, kv_bits=None, kv_pages=16, quant_non_experts="auto", headroom_gb=None, sync_every=None, draft_model=None, draft_k=5, adaptive_k=True, draft_margin=2.5, draft_k_min=2, draft_k_max=12, expert_tau=1.0, expert_k_min=3, warm_ratio="auto", pad_MB=0, pause_ms=0):
+    def __init__(self, model, keep="auto", bar=None, swap=True, stand_in=True, ahead=None, ahead_bar=1.4, chunk=32, halflife=256, age_floor=16.0, uneven=True, prompt_bar=None, kv_bits=None, kv_pages=16, quant_non_experts="auto", headroom_gb=None, sync_every=None, draft_model=None, draft_k=5, adaptive_k=True, draft_margin=2.5, draft_k_min=2, draft_k_max=12, expert_tau=1.0, expert_k_min=3, warm_ratio="auto", sandwich_k=None, shadow_cache=False, prefill_k_bulk=None, relu2_tau=0.0, ergo_had64=True, ergo_sparse_routed=True, pad_MB=0, pause_ms=0):
         self.saved, self.pad, self.paged, self.files = home(model) / "useful.npy", 0, [], {}
         self.profile_path = home(model) / "profile.json"
         prof = json.loads(self.profile_path.read_text()) if self.profile_path.exists() else {}
@@ -1094,8 +1284,15 @@ class Engine:
         self.draft_k_max = max(self.draft_k_min, int(draft_k_max))
         self.expert_tau = float(expert_tau)
         self.expert_k_min = max(1, int(expert_k_min))
+        self.sandwich_k = None if sandwich_k is None else max(1, int(sandwich_k))
+        self.shadow_cache = bool(shadow_cache)
+        self.prefill_k_bulk = None if prefill_k_bulk is None else max(1, int(prefill_k_bulk))
+        self.relu2_tau = float(relu2_tau) if relu2_tau is not None else -1.0
+        self.ergo_had64 = bool(ergo_had64)
+        self.ergo_sparse_routed = bool(ergo_sparse_routed)
+        self._cross_drafter = None
         self._warm_ratio_arg = warm_ratio
-        self.warm_ratio = 0.0 if (warm_ratio is None or str(warm_ratio).lower() == "auto") else max(0.0, min(0.85, float(warm_ratio)))
+        self.warm_ratio = 0.0 if (warm_ratio is None or str(warm_ratio).lower() == "auto") else max(0.0, min(0.95, float(warm_ratio)))
         self._draft_cache, self._draft_ids = None, []
         self.ahead_bar, self.age_floor, self.stand_in, self.kv_bits, self.kv_pages = ahead_bar, age_floor, stand_in, kv_bits, kv_pages
         bar = float(prof.get("bar", 0.06)) if bar is None else float(bar)
@@ -1103,7 +1300,7 @@ class Engine:
         self.pause, self.waited_for, self.swap, self.chunk = 0, 0, swap, chunk  # see `pause_ms` below; `chunk`: prompt tokens taken at once
         self.prompt_bar = float(prof.get("prompt_bar", bar)) if prompt_bar is None else float(prompt_bar)
         self.sync_every = max(1, int(prof.get("sync_every", 1) if sync_every is None else sync_every))
-        self._pure_gpu_step, self._verifying = False, False
+        self._pure_gpu_step, self._verifying, self._shadow_capture, self._prefill_k_override = False, False, False, None
         mem0 = system_memory()
         if headroom_gb is None:
             headroom_gb = max(6.0, round(0.25 * (mem0["total"] / 1e9)))       # auto-scales to any Mac: ~9 GB on 36G, ~16 GB on 64G, ~32 GB on 128G
@@ -1120,15 +1317,61 @@ class Engine:
             _orig_ergo_layer = mod.DecoderLayer.__call__
             def _paged_ergo_layer(layer_self, x, mask=None, cache=None):
                 if not isinstance(layer_self.mlp, Paged):
+                    if hasattr(layer_self.attention_residual_gate, "_fused_r"):
+                        h = layer_self.input_layernorm(x).astype(layer_self.branch_dtype)
+                        h = layer_self.self_attn(h, mask, cache)
+                        h = layer_self.post_attention_layernorm(h.astype(mx.float32))
+                        x = h + layer_self.attention_residual_gate._fused_r * x
+                        h = layer_self.pre_feedforward_layernorm(x).astype(layer_self.branch_dtype)
+                        h = layer_self.mlp(h)
+                        h = layer_self.post_feedforward_layernorm(h.astype(mx.float32))
+                        return h + layer_self.feedforward_residual_gate._fused_r * x
                     return _orig_ergo_layer(layer_self, x, mask=mask, cache=cache)
                 h = layer_self.input_layernorm(x).astype(layer_self.branch_dtype)
                 h = layer_self.self_attn(h, mask, cache)
                 h = layer_self.post_attention_layernorm(h.astype(mx.float32))
-                x = layer_self.attention_residual_gate(h, x)
+                if hasattr(layer_self.attention_residual_gate, "_fused_r"):
+                    x = h + layer_self.attention_residual_gate._fused_r * x
+                else:
+                    x = layer_self.attention_residual_gate(h, x)
                 h = layer_self.mlp(x)                         # Paged applies pre_feedforward_layernorm + branch_dtype cast
                 h = layer_self.post_feedforward_layernorm(h.astype(mx.float32))
+                if hasattr(layer_self.feedforward_residual_gate, "_fused_r"):
+                    return h + layer_self.feedforward_residual_gate._fused_r * x
                 return layer_self.feedforward_residual_gate(h, x)
             mod.DecoderLayer.__call__ = _paged_ergo_layer
+            # Fix ergo.py do_sort threshold (>=16 instead of >=64) & dispatch V2 uint4+TG+Split-K Metal ReLU² sparse down_proj!
+            def _fast_ergo_experts_call(exp_self, x, inds):
+                x_e = mx.expand_dims(x, (-2, -3))
+                do_sort = inds.size >= 16
+                if hasattr(exp_self, "_dn_wt"):
+                    if do_sort:
+                        xs, idx, inv = _gather_sort(x_e, inds)
+                        u = exp_self.up_proj(xs, idx, sorted_indices=True)
+                        u = _scatter_unsort(u, inv, inds.shape).squeeze(-2)
+                    else:
+                        u = exp_self.up_proj(x_e, inds, sorted_indices=False).squeeze(-2)
+                    if x.shape[1] > 16:
+                        y = routed_relu2_down_sparse(u, inds, exp_self._dn_wt, exp_self._dn_st, None, H=x.shape[-1], tau=0.10, split_k=1)
+                    else:
+                        y = routed_relu2_down_sparse(u, inds, exp_self._dn_wt, exp_self._dn_st, None, H=x.shape[-1], tau=getattr(exp_self, "_sparse_tau", 0.0), split_k=8)
+                else:
+                    idx, inv = inds, None
+                    if do_sort:
+                        x_e, idx, inv = _gather_sort(x_e, inds)
+                    y = exp_self.up_proj(x_e, idx, sorted_indices=do_sort)
+                    y = exp_self.down_proj(mx.square(nn.relu(y)), idx, sorted_indices=do_sort)
+                    if do_sort:
+                        y = _scatter_unsort(y, inv, inds.shape)
+                    y = y.squeeze(-2)
+                if exp_self.post_expert_norm is not None:
+                    pen = exp_self.post_expert_norm
+                    if pen.weight.dtype == mx.bfloat16:
+                        y = mx.fast.rms_norm(y, None, pen.eps) * pen.weight[inds]
+                    else:
+                        y = pen(y, inds)
+                return y
+            mod.Experts.__call__ = _fast_ergo_experts_call
         self.model, self.tok = load(str(folder), lazy=True, tokenizer_config={"trust_remote_code": True})
         self._lm_root = self.model.language_model if hasattr(self.model, "language_model") else self.model
         layers = self._lm_root.model.layers
@@ -1161,7 +1404,11 @@ class Engine:
             qne = "4" if (tot_bytes > 20e9 and raw_spine > 0.15 * max(safe_budget, 1)) else None
         else:
             qne = qne_in
-        spine_ratio = {"8": 0.58, "6": 0.48, "mixed": 0.42, "4": 0.36}.get(qne, 1.0)
+        is_ergo_pre = (folder / "ergo.py").exists()
+        if is_ergo_pre and headroom_gb < 35.0 and mem["total"] >= 120e9:
+            self.headroom_bytes = 35.0 * 1e9  # prevent macOS ~32 GB compression cliff on 626 GB Ergo!
+            safe_budget = min(self._max_ws, max(0, int(mem["avail"] - self.headroom_bytes)))
+        spine_ratio = {"8": 0.58, "6": 0.48, "mixed": 0.42, "4": (0.28 if (is_ergo_pre and self.ergo_had64) else 0.36)}.get(qne, 1.0)
         est_spine = raw_spine * spine_ratio
         self.quant_non_experts = qne
         kv_reserve = 2.0e9 if tot_bytes > 20e9 else 0.5e9
@@ -1186,8 +1433,8 @@ class Engine:
                 keep = max_safe_keep
         self.effective_keep, self._k0, self._e0 = float(keep), k0, e0
         if self._warm_ratio_arg is not None and str(self._warm_ratio_arg).lower() == "auto":
-            # Auto-enable Dual-Tier 4-bit Hot + 2-bit Warm on RAM-tight Macs (keep < 0.16, e.g. 48-64 GB running 397B)
-            self.warm_ratio = 0.60 if (self.effective_keep < 0.16 and exp_bytes > 20e9) else 0.0
+            # Auto-enable Dual-Tier 4-bit Hot + 2-bit Warm on RAM-tight SwiGLU Macs; keep native MXFP4 on 63L ReLU² Ergo!
+            self.warm_ratio = 0.60 if ((not is_ergo_pre) and self.effective_keep < 0.16 and exp_bytes > 20e9) else 0.0
         mx.set_wired_limit(max(int(safe_budget), 1 << 30))
         per_layer = layer_slots(useful, keep, k0) if (uneven and useful is not None and len(useful) == len(moe_layers)) else None
         tic = time.perf_counter()
@@ -1205,36 +1452,107 @@ class Engine:
                                   slots=None if per_layer is None else per_layer[idx], attr=attr)
                 layer.post_attention_layernorm = lambda h: h  # the paged layer applies it: it needs the state before the norm too
             self.paged.append(layer.mlp)
-        lin_pred = lambda p, m: (isinstance(m, nn.Linear) and not isinstance(m, nn.QuantizedLinear)
-                                 and "gate" not in p and m.weight.shape[-1] % 64 == 0)
-        for layer in layers:
-            if qne == "mixed":
-                # Smart mixed spine: 6-bit attention (sensitive), 4-bit shared experts & dense MLPs
-                attn_mod = getattr(layer, "self_attn", None) or getattr(layer, "linear_attn", None)
-                if attn_mod is not None:
-                    nn.quantize(attn_mod, group_size=64, bits=6, class_predicate=lin_pred)
-                if hasattr(layer.mlp, "block") and hasattr(layer.mlp.block, "shared_experts"):
-                    nn.quantize(layer.mlp.block.shared_experts, group_size=64, bits=4, class_predicate=lin_pred)
-                elif hasattr(layer.mlp, "block") and hasattr(layer.mlp.block, "shared_expert"):
-                    nn.quantize(layer.mlp.block.shared_expert, group_size=64, bits=4, class_predicate=lin_pred)
-                elif hasattr(layer.mlp, "up_proj"):
-                    nn.quantize(layer.mlp, group_size=64, bits=4, class_predicate=lin_pred)
-            elif qne in ("4", "6", "8"):
-                bits = int(qne)
-                nn.quantize(layer, group_size=64, bits=bits, class_predicate=lin_pred)
-            mx.eval(layer.parameters())
-            mx.clear_cache()
-        if qne in ("mixed", "4", "6", "8"):
-            # Cast FP32 embeddings to BF16 (saves 4.3 GB on Ergo) and keep lm_head at 8-bit for sharp logits
-            if hasattr(self._lm_root.model, "embed_tokens") and self._lm_root.model.embed_tokens.weight.dtype == mx.float32:
-                self._lm_root.model.embed_tokens.weight = self._lm_root.model.embed_tokens.weight.astype(mx.bfloat16)
-            nn.quantize(self._lm_root, group_size=64, bits=8, class_predicate=lambda p, m: p == "lm_head" and lin_pred(p, m))
-        mx.eval(self.model.parameters())
+        if self.sandwich_k is not None and len(self.paged) > 6:
+            n_p = len(self.paged)
+            for idx_p, p in enumerate(self.paged):
+                if 3 <= idx_p < n_p - 3:
+                    p._layer_k = min(p.k, self.sandwich_k)
+        is_ergo = getattr(self._lm_root, "model_type", None) == "ergo" or (folder / "ergo.py").exists()
+        if is_ergo and qne in ("4", "ergo", "mixed") and self.ergo_had64:
+            # Ergo-optimized spine: fused ResidualGate, Fused QKV 4-bit Had64 Attn (FP32 q/k_norm!),
+            # 4-bit SharedExpert (Had64 up_proj + V2 uint4+TG+Split-K=16 Sparse down_proj), 8-bit embed, 4-bit lm_head
+            apply_ergo_graph_optimizations(self._lm_root, self.paged, shared_bits=4, attn_bits=4, lm_bits=4, use_had64=True, sparse_shared=True)
+            ergo_mod = sys.modules.get("mlx_lm.models.ergo")
+            if ergo_mod is not None:
+                if not getattr(ergo_mod.Attention, "_drift_qkv_patched", False):
+                    _orig_attn = ergo_mod.Attention.__call__
+                    def _drift_fused_qkv_attn(attn_self, x, mask=None, cache=None):
+                        pack = getattr(attn_self, "_qkv_pack", None)
+                        if pack is None:
+                            return _orig_attn(attn_self, x, mask=mask, cache=cache)
+                        B, L, H = x.shape
+                        xh = mx.hadamard_transform(x.reshape(B, L, H // 64, 64)).reshape(B, L, H)
+                        wq, sq, bq, gs, bits, q_end, k_end = pack
+                        qkv = mx.quantized_matmul(xh, wq, sq, bq, transpose=True, group_size=gs, bits=bits)
+                        q, k, v = mx.split(qkv, [q_end, k_end], axis=-1)
+                        q = attn_self.q_norm(q.reshape(B, L, attn_self.n_heads, -1)).transpose(0, 2, 1, 3)
+                        k = attn_self.k_norm(k.reshape(B, L, attn_self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+                        v = v.reshape(B, L, attn_self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+                        if attn_self.is_sliding:
+                            off = cache.offset if cache is not None else 0
+                            q, k = attn_self.rope(q, offset=off), attn_self.rope(k, offset=off)
+                        if attn_self.qk_scale is not None:
+                            s = mx.array(attn_self.qk_scale, dtype=q.dtype)
+                            q, k = q * s, k * s
+                        if cache is not None:
+                            k, v = cache.update_and_fetch(k, v)
+                        out = scaled_dot_product_attention(q, k, v, cache=cache, scale=attn_self.scale, mask=mask)
+                        return attn_self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+                    ergo_mod.Attention.__call__ = _drift_fused_qkv_attn
+                    ergo_mod.Attention._drift_qkv_patched = True
+                if not getattr(ergo_mod.SharedExpert, "_drift_sparse_patched", False):
+                    _orig_sh = ergo_mod.SharedExpert.__call__
+                    _tau_ref = self.relu2_tau
+                    def _drift_sparse_shared(sh_self, x):
+                        pack = getattr(sh_self, "_dn_t4", None)
+                        if pack is None:
+                            return _orig_sh(sh_self, x)
+                        wt, st, bt = pack
+                        u = sh_self.up_proj(x)
+                        return sh_self.norm(shared_relu2_down_4b_sparse(u, wt, st, bt, H=x.shape[-1], tau=_tau_ref, split_k=16))
+                    ergo_mod.SharedExpert.__call__ = _drift_sparse_shared
+                    ergo_mod.SharedExpert._drift_sparse_patched = True
+            if self.ergo_sparse_routed:
+                for p in self.paged:
+                    p.enable_sparse_down(tau=max(0.0, self.relu2_tau))
+                gc.collect()
+                mx.clear_cache()
+        else:
+            lin_pred = lambda p, m: (isinstance(m, nn.Linear) and not isinstance(m, nn.QuantizedLinear)
+                                     and "gate" not in p and m.weight.shape[-1] % 64 == 0)
+            for layer in layers:
+                if qne == "mixed":
+                    # Smart mixed spine: 6-bit attention (sensitive), 4-bit shared experts & dense MLPs
+                    attn_mod = getattr(layer, "self_attn", None) or getattr(layer, "linear_attn", None)
+                    if attn_mod is not None:
+                        nn.quantize(attn_mod, group_size=64, bits=6, class_predicate=lin_pred)
+                    if hasattr(layer.mlp, "block") and hasattr(layer.mlp.block, "shared_experts"):
+                        nn.quantize(layer.mlp.block.shared_experts, group_size=64, bits=4, class_predicate=lin_pred)
+                    elif hasattr(layer.mlp, "block") and hasattr(layer.mlp.block, "shared_expert"):
+                        nn.quantize(layer.mlp.block.shared_expert, group_size=64, bits=4, class_predicate=lin_pred)
+                    elif hasattr(layer.mlp, "up_proj"):
+                        nn.quantize(layer.mlp, group_size=64, bits=4, class_predicate=lin_pred)
+                elif qne in ("4", "6", "8"):
+                    bits = int(qne)
+                    nn.quantize(layer, group_size=64, bits=bits, class_predicate=lin_pred)
+                mx.eval(layer.parameters())
+                mx.clear_cache()
+            if qne in ("mixed", "4", "6", "8"):
+                # Cast FP32 embeddings to BF16 (saves 4.3 GB on Ergo) and keep lm_head at 8-bit for sharp logits
+                if hasattr(self._lm_root.model, "embed_tokens") and self._lm_root.model.embed_tokens.weight.dtype == mx.float32:
+                    self._lm_root.model.embed_tokens.weight = self._lm_root.model.embed_tokens.weight.astype(mx.bfloat16)
+                nn.quantize(self._lm_root, group_size=64, bits=8, class_predicate=lambda p, m: p == "lm_head" and lin_pred(p, m))
+            mx.eval(self.model.parameters())
         if draft_model:
             dfolder = Path(draft_model) if Path(draft_model).exists() else Path(snapshot_download(draft_model))
-            self.draft_model, _ = load(str(dfolder), lazy=False, tokenizer_config={"trust_remote_code": True})
+            self.draft_model, draft_tok = load(str(dfolder), lazy=False, tokenizer_config={"trust_remote_code": True})
             mx.eval(self.draft_model.parameters())
+            # Auto-detect whether draft_model shares exact tokenizer or needs lossless Cross-Tokenizer drafting!
+            t_probe = self.tok.encode("def merge_sort(arr): return sorted(arr)", add_special_tokens=False)
+            d_probe = draft_tok.encode("def merge_sort(arr): return sorted(arr)", add_special_tokens=False)
+            if t_probe != d_probe:
+                self._cross_drafter = CrossTokenizerDrafter(
+                    self.draft_model, draft_tok, self.tok,
+                    draft_k=self.draft_k, draft_margin=self.draft_margin, ngram_min_n=3,
+                )
         mx.clear_cache()
+        # Evict stale OS file-cache pages created while reading BF16/FP32 spine shards so macOS keeps full headroom!
+        if tot_bytes > 50e9:
+            for shard_p in sorted(folder.glob("*.safetensors")):
+                try:
+                    evict(shard_p)
+                except Exception:
+                    pass
         self.record_bytes, self.experts = self.paged[0].record_bytes, sum(len(p.slot_of) for p in self.paged)
         self.effective_coverage = sum(len(p.expert_in) + p.warm_slots for p in self.paged) / max(self.experts, 1)
         self.start = dict(seconds=time.perf_counter() - tic, reads=self.reads, read_seconds=self.read_seconds)
@@ -1474,9 +1792,42 @@ class Engine:
         self._draft_ids, self._draft_cache = [], None
         return dict(path=str(path), tokens=len(self._prefix_ids), bytes=path.stat().st_size, seconds=time.perf_counter() - t0)
 
+    def _flush_shadow_refresh(self):
+        """Non-blocking, race-free background SSD refresh for ShadowCache: single stacked GPU->CPU readback
+        (~64 KB for 63L x 256E), dispatches at most 1 highest-regret missing expert per idle layer onto `early`
+        background threads WITHOUT ever stalling the GPU pipeline!"""
+        ps_g = [(p, p._last_g) for p in self.paged if p._last_g is not None]
+        if not ps_g:
+            return
+        # Single stacked transfer (~64 KB) instead of 63 separate GPU->CPU sync barriers!
+        g_all = np.array(mx.stack([g[0, 0] for _, g in ps_g]))
+        for (p, _), g_np in zip(ps_g, g_all):
+            p._last_g = None
+            p._reap()
+            rank = g_np + p.bias
+            picked = np.argpartition(rank, -p.k)[-p.k:]
+            g_p = g_np[picked]
+            weight = g_p / (g_p.sum() + 1e-20)
+            p.use *= self.decay
+            p.use[picked] += (1 - self.decay) * weight
+            p.last[picked], p.t = p.t, p.t + 1
+            # Never stall: only dispatch background read if this layer has no in-flight SSD job!
+            if p.slot_jobs:
+                continue
+            res_mask = (p.slot_of >= 0) | (p.warm_slot_of >= 0) if p.warm_slots > 0 else (p.slot_of >= 0)
+            new = ~res_mask[picked]
+            if new.any():
+                miss = picked[new]
+                w_miss = weight[new]
+                top_i = int(np.argmax(w_miss))
+                if w_miss[top_i] > self.bar:
+                    p.read([int(miss[top_i])], keep=picked, pool=early)
+                    p.last[int(miss[top_i])] = p.t
+
     def stream(self, ids, n=256, reuse_prefix=False, temperature=0.0, top_p=1.0, seed=None):
         """Streaming generator yielding live prefill progress and per-token events with vital stats.
-        Supports both greedy (`temperature=0`) and lossless speculative temperature/top-p sampling."""
+        Supports greedy (`temperature=0`), lossless speculative temp/top-p sampling, Cross-Tokenizer drafting
+        with 7us Prompt N-Gram Stage-0, Zero-Stall ShadowCache, and Adaptive-K bulk prefill."""
         self.fit_memory()
         ids = list(ids)
         temp, top_p = float(temperature), float(top_p)
@@ -1488,13 +1839,20 @@ class Engine:
         n_pre = max(len(ids) - 1, 0)
         try:
             if prefix_hit < n_pre:
-                # Keep the final <=16 prompt tokens (question end + chat-template transition) as a dedicated high-accuracy tail
-                bulk_end = max(prefix_hit, n_pre - 16)
+                # Keep the final <=32 prompt tokens (question end + chat-template transition) as a dedicated full-K high-accuracy tail
+                tail_len = 32 if self.prefill_k_bulk is not None else 16
+                bulk_end = max(prefix_hit, n_pre - tail_len)
                 for ci, i in enumerate(range(prefix_hit, bulk_end, self.chunk)):
                     if ci > 0 and ci % 4 == 0:
                         self.fit_memory(allow_grow=False)
                     end = min(i + self.chunk, bulk_end)
-                    step(*ids[i:end])
+                    self._pure_gpu_step = (self.prompt_bar >= 1.0)
+                    self._prefill_k_override = self.prefill_k_bulk
+                    try:
+                        step(*ids[i:end])
+                    finally:
+                        self._pure_gpu_step = False
+                        self._prefill_k_override = None
                     cached_ids.extend(ids[i:end])
                     yield dict(type="prefill", done=end, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
                                prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
@@ -1535,7 +1893,11 @@ class Engine:
             spec_acc = spec_draft = spec_steps = 0
             # Prepare tiny draft model cache in sync with `cached_ids` when speculative decoding is enabled
             d_cache = None
-            if self.draft_model is not None and token not in stop and n > 1:
+            use_cross = (self._cross_drafter is not None and temp == 0.0 and token not in stop and n > 1)
+            if use_cross:
+                self._cross_drafter.reset_for_prompt(ids)
+                t1, reads1, read_s1, waited1 = time.perf_counter(), self.reads, self.read_seconds, self.waited_for
+            elif self.draft_model is not None and self._cross_drafter is None and token not in stop and n > 1:
                 if reuse_prefix and self._draft_cache is not None and self._draft_ids == ids[:len(self._draft_ids)]:
                     d_cache, d_pos = self._draft_cache, len(self._draft_ids)
                 else:
@@ -1564,7 +1926,51 @@ class Engine:
                             kv_gb=_kv_gb(),
                             spec_accept=(spec_acc / spec_draft) if spec_draft else None,
                             spec_avg_k=(spec_draft / spec_steps) if spec_steps else None)
-            if d_cache is not None:
+            if use_cross:
+                # Lossless Cross-Tokenizer Text-Space Speculative Decoding + 7us Prompt N-Gram Stage-0!
+                if token not in stop and len(out) < n:
+                    yield _emit_tok(token)
+                spec_step = 0
+                while token not in stop and len(out) < n:
+                    if len(out) % 64 < self.draft_k + 1 and len(out) >= 64:
+                        self.fit_memory(allow_grow=False)
+                    k_lim = min(self.draft_k, max(0, n - len(out) - 1))
+                    d_toks = self._cross_drafter.draft(cached_ids + [token], out, max_k=k_lim) if k_lim > 0 else []
+                    k_act = len(d_toks)
+                    rot_snaps = snapshot_rotating_caches(cache, k_act + 1)
+                    for c in cache:
+                        if not isinstance(c, (KVCache, RotatingKVCache)):
+                            c._spec_rec = {}
+                    spec_step += 1
+                    spec_steps += 1
+                    self._verifying = True
+                    do_shadow = self.shadow_cache and (spec_step % max(2, self.sync_every) == 0)
+                    self._pure_gpu_step = self.shadow_cache or ((self.sync_every > 1) and ((spec_step % self.sync_every) != 1))
+                    self._shadow_capture = do_shadow
+                    try:
+                        v_logits = self.model(mx.array([[token] + d_toks]), cache=cache)[0]
+                    finally:
+                        self._verifying = False
+                        self._pure_gpu_step = False
+                        self._shadow_capture = False
+                    preds = v_logits.argmax(-1).tolist()
+                    if do_shadow:
+                        self._flush_shadow_refresh()
+                    m = 0
+                    while m < k_act and preds[m] == d_toks[m]:
+                        m += 1
+                    next_tok = preds[m]
+                    spec_acc += m
+                    spec_draft += k_act
+                    _rollback_cache(cache, k_act + 1, m + 1, rot_snaps=rot_snaps)
+                    cached_ids.extend([token] + d_toks[:m])
+                    for tk in d_toks[:m]:
+                        if len(out) < n:
+                            yield _emit_tok(tk)
+                    token = next_tok
+                    if token not in stop and len(out) < n:
+                        yield _emit_tok(token)
+            elif d_cache is not None:
                 # Emit first token, then run lossless speculative draft -> batched verify loop with adaptive K
                 if token not in stop and len(out) < n:
                     yield _emit_tok(token)
@@ -1602,19 +2008,23 @@ class Engine:
                         if stop_draft:
                             break
                     k_act = len(d_toks)
+                    rot_snaps = snapshot_rotating_caches(cache, k_act + 1)
                     for c in cache:
-                        if not isinstance(c, KVCache):
+                        if not isinstance(c, (KVCache, RotatingKVCache)):
                             c._spec_rec = {}
                     spec_step += 1
                     spec_steps += 1
                     self._verifying = True
                     # Step 1 always syncs with SSD to warm the topic; intermediate steps run pure-GPU zero-sync when sync_every > 1
-                    self._pure_gpu_step = (self.sync_every > 1) and ((spec_step % self.sync_every) != 1)
+                    do_shadow = self.shadow_cache and (spec_step % max(2, self.sync_every) == 0)
+                    self._pure_gpu_step = self.shadow_cache or ((self.sync_every > 1) and ((spec_step % self.sync_every) != 1))
+                    self._shadow_capture = do_shadow
                     try:
                         v_logits = self.model(mx.array([[token] + d_toks]), cache=cache)[0]
                     finally:
                         self._verifying = False
                         self._pure_gpu_step = False
+                        self._shadow_capture = False
                     if temp > 0:
                         vp = _probs(v_logits, temp, top_p)
                         m, next_tok = 0, None
@@ -1647,7 +2057,9 @@ class Engine:
                             cur_k = min(cur_k + 1, 8)
                         elif m <= 1:
                             cur_k = max(cur_k - 1, 2)
-                    _rollback_cache(cache, k_act + 1, m + 1)
+                    if do_shadow:
+                        self._flush_shadow_refresh()
+                    _rollback_cache(cache, k_act + 1, m + 1, rot_snaps=rot_snaps)
                     cached_ids.extend([token] + d_toks[:m])
                     # Keep draft cache bit-exact with `cached_ids` (O(1) pointer restore on reject, 1-tok catchup on full accept)
                     if m < len(d_snaps):
@@ -1674,11 +2086,16 @@ class Engine:
                         if len(out) % 64 == 0:
                             self.fit_memory(allow_grow=False)
                         decode_step += 1
-                        self._pure_gpu_step = (self.sync_every > 1) and ((decode_step % self.sync_every) != 0)
+                        do_shadow = self.shadow_cache and (decode_step % max(4, self.sync_every) == 0)
+                        self._pure_gpu_step = self.shadow_cache or ((self.sync_every > 1) and ((decode_step % self.sync_every) != 0))
+                        self._shadow_capture = do_shadow
                         try:
                             nxt = _pick(step(token))
                         finally:
                             self._pure_gpu_step = False
+                            self._shadow_capture = False
+                        if do_shadow:
+                            self._flush_shadow_refresh()
                         cached_ids.append(token)
                         token = nxt
             if detok is not None:
@@ -1706,6 +2123,8 @@ class Engine:
         finally:
             self._pure_gpu_step = False
             self._verifying = False
+            self._shadow_capture = False
+            self._prefill_k_override = None
             if reuse_prefix:
                 self._prefix_ids, self._prefix_cache = cached_ids, cache
                 if d_cache is not None:

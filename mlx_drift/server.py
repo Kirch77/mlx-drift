@@ -30,6 +30,7 @@ BUILTIN_MATH = [
 ]
 
 MODELS = {
+    "ergo": "ale-che/Ergo-mlx-mxfp4",
     "qwen397b": "mlx-community/Qwen3.5-397B-A17B-4bit",
     "80b": "mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit",
     "35b": "mlx-community/Qwen3.5-35B-A3B-4bit",
@@ -38,7 +39,7 @@ DRAFTS = {
     "0.8b": "mlx-community/Qwen3.5-0.8B-4bit",
     "2b": "mlx-community/Qwen3.5-2B-4bit",
 }
-DEFAULTS = dict(model="qwen397b", draft="0.8b", sync=3, keep=1.0, headroom=32.0, bar=0.06, prompt_bar=0.15, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5, warm_ratio="auto")
+DEFAULTS = dict(model="ergo", draft="0.8b", sync=3, keep=1.0, headroom=35.0, bar=0.06, prompt_bar=0.15, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5, warm_ratio="auto", sandwich_k=6)
 SNAPS = RUNS / "snapshots"
 MLX = ThreadPoolExecutor(max_workers=1)     # keep all MLX/Metal GPU ops on one consistent thread
 STATE = dict(eng=None, cfg=None, stop=False, msgs=[], api_msgs=[])
@@ -99,6 +100,7 @@ def get_engine(cfg):
     """Load or reuse engine if model/keep/qne/draft matches; update lightweight runtime dials in place."""
     model_id = resolve_model(cfg["model"])
     draft_id = resolve_draft(cfg["draft"], model_id)
+    is_ergo = "ergo" in model_id.lower()
     key = (model_id, cfg["keep"], cfg["qne"], draft_id, cfg["warm_ratio"])
     if STATE["eng"] is None or STATE["cfg"] != key:
         if STATE["eng"] is not None:
@@ -107,19 +109,37 @@ def get_engine(cfg):
             STATE["cfg"] = None
             gc.collect()
             mx.clear_cache()
-        STATE["eng"] = Engine(model_id, keep=cfg["keep"], bar=cfg["bar"], prompt_bar=cfg["prompt_bar"],
-                              stand_in=cfg["stand_in"], chunk=cfg["chunk"], kv_bits=cfg["kv_bits"], kv_pages=cfg["kv_pages"],
-                              quant_non_experts=cfg["qne"], headroom_gb=cfg["headroom"], sync_every=cfg["sync"],
-                              draft_model=draft_id, draft_k=5, draft_margin=cfg["draft_margin"],
-                              expert_tau=cfg["expert_tau"], warm_ratio=cfg["warm_ratio"])
+        if is_ergo:
+            STATE["eng"] = Engine(
+                model_id, keep=cfg["keep"], bar=0.04, prompt_bar=1.0, stand_in=True,
+                chunk=max(256, int(cfg["chunk"])), kv_bits=cfg["kv_bits"], kv_pages=cfg["kv_pages"],
+                quant_non_experts="4" if cfg["qne"] == "auto" else cfg["qne"],
+                headroom_gb=max(35.0, float(cfg["headroom"])), sync_every=9999,
+                draft_model=draft_id, draft_k=5, draft_margin=cfg["draft_margin"],
+                expert_tau=cfg["expert_tau"], warm_ratio=0.0,
+                shadow_cache=True, sandwich_k=cfg.get("sandwich_k"), prefill_k_bulk=4,
+                relu2_tau=0.0, ergo_had64=True, ergo_sparse_routed=True, ahead=0,
+            )
+        else:
+            STATE["eng"] = Engine(model_id, keep=cfg["keep"], bar=cfg["bar"], prompt_bar=cfg["prompt_bar"],
+                                  stand_in=cfg["stand_in"], chunk=cfg["chunk"], kv_bits=cfg["kv_bits"], kv_pages=cfg["kv_pages"],
+                                  quant_non_experts=cfg["qne"], headroom_gb=cfg["headroom"], sync_every=cfg["sync"],
+                                  draft_model=draft_id, draft_k=5, draft_margin=cfg["draft_margin"],
+                                  expert_tau=cfg["expert_tau"], warm_ratio=cfg["warm_ratio"])
         STATE["cfg"] = key
         STATE["msgs"] = []
         STATE["api_msgs"] = []
     eng = STATE["eng"]
-    eng.bar, eng.prompt_bar, eng.stand_in = cfg["bar"], cfg["prompt_bar"], cfg["stand_in"]
-    eng.chunk, eng.kv_bits, eng.kv_pages = cfg["chunk"], cfg["kv_bits"], cfg["kv_pages"]
-    eng.headroom_bytes = float(cfg["headroom"]) * 1e9
-    eng.sync_every = int(cfg["sync"])
+    if is_ergo:
+        sk = cfg.get("sandwich_k")
+        n_p = len(eng.paged)
+        for idx_p, p in enumerate(eng.paged):
+            p._layer_k = p.k if (sk is None or idx_p < 3 or idx_p >= n_p - 3) else min(p.k, int(sk))
+    else:
+        eng.bar, eng.prompt_bar, eng.stand_in = cfg["bar"], cfg["prompt_bar"], cfg["stand_in"]
+        eng.chunk, eng.kv_bits, eng.kv_pages = cfg["chunk"], cfg["kv_bits"], cfg["kv_pages"]
+        eng.headroom_bytes = float(cfg["headroom"]) * 1e9
+        eng.sync_every = int(cfg["sync"])
     eng.expert_tau = float(cfg["expert_tau"])
     eng.draft_margin = float(cfg["draft_margin"])
     return eng
@@ -338,7 +358,8 @@ HTML = r"""<!doctype html>
       <span class="brand-name">mlx-drift</span>
       <span class="sep">/</span>
       <select class="model-pick" id="model" onchange="syncTitle()">
-        <option value="qwen397b" selected>Qwen3.5-397B · 224 GB</option>
+        <option value="ergo" selected>Amazon Ergo-1.11T · 626 GB</option>
+        <option value="qwen397b">Qwen3.5-397B · 224 GB</option>
         <option value="80b">Qwen3-Next-80B · 45 GB</option>
         <option value="35b">Qwen3.5-35B · 20 GB</option>
       </select>
@@ -406,8 +427,8 @@ HTML = r"""<!doctype html>
   <main id="scroller">
     <div class="chat-col" id="chat">
       <div class="welcome" id="welcome">
-        <h2 id="wTitle">Qwen3.5-397B, locally.</h2>
-        <p id="wSub">224 GB 4-bit · streamed directly from your MacBook's SSD</p>
+        <h2 id="wTitle">Amazon Ergo-1.11T, locally.</h2>
+        <p id="wSub">626 GB MXFP4 · V2 Metal ReLU² Sparse · streamed directly from your MacBook's SSD</p>
         <div class="pills">
           <button class="pchip" onclick="quickAsk('Write a clean, well-typed Python function merge_intervals(intervals) with O(n log n) complexity and 3 concise assert tests.')">Python: merge_intervals</button>
           <button class="pchip" onclick="quickAsk('Explain in 4 crisp sentences how NVMe-paged Mixture-of-Experts lets a 224 GB frontier model run smoothly on a 128 GB MacBook.')">Explain NVMe MoE paging</button>
@@ -444,6 +465,7 @@ HTML = r"""<!doctype html>
         <label class="fld">Temperature<select id="temp"><option value="0.0" selected>0.0 (Greedy)</option><option value="0.6">0.6 (Chat)</option><option value="0.8">0.8 (Creative)</option></select></label>
         <label class="fld">Spec Margin<input id="margin" type="number" step="0.5" value="2.5"></label>
         <label class="fld">Dual-Tier 2-bit<select id="warm"><option value="auto" selected>Auto</option><option value="0.0">Off (All 4b)</option><option value="0.50">50% Warm 2b</option><option value="0.65">65% Warm 2b</option></select></label>
+        <label class="fld">Sandwich-K<select id="sandk"><option value="6" selected>6 (20+ tok/s)</option><option value="">Off (Full K=8)</option><option value="5">5 (Turbo)</option></select></label>
         <label class="fld">Max Tokens<input id="ntok" type="number" value="384"></label>
       </div>
     </div>
@@ -502,13 +524,16 @@ const ICO_SEND='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stro
 const ICO_STOP='<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>';
 
 function syncTitle(){
+  const mVal=$("model").value;
   const txt=$("model").options[$("model").selectedIndex].text;
   const [name, sz] = txt.split(" · ");
   if($("wTitle")) $("wTitle").textContent = name + ", locally.";
-  if($("wSub")) $("wSub").textContent = (sz ? sz + " 4-bit · " : "") + "streamed directly from your MacBook's SSD";
+  if($("wSub")) $("wSub").textContent = mVal==="ergo"
+    ? "626 GB MXFP4 · V2 Metal ReLU² Sparse · streamed directly from your MacBook's SSD"
+    : (sz ? sz + " 4-bit · " : "") + "streamed directly from your MacBook's SSD";
   if($("ramLbl")) $("ramLbl").textContent = sz ? `RAM · ${sz} Model` : "Unified RAM";
   const d=$("draft").value;
-  if($("draftLbl")) $("draftLbl").textContent = d ? `${d.toUpperCase()} draft` : "Off";
+  if($("draftLbl")) $("draftLbl").textContent = mVal==="ergo" ? "V2 Metal Sparse" : (d ? `${d.toUpperCase()} draft` : "Off");
 }
 function toggleDrawer(force){
   const open = force!==undefined ? force : !$("drawer").classList.contains("open");
@@ -765,7 +790,7 @@ function start(mode, cont){
     model:$("model").value,draft:$("draft").value,sync:$("sync").value,keep:$("keep").value,
     hr:$("hr").value,qne:$("qne").value,bar:$("bar").value,pbar:$("pbar").value,
     chunk:$("chunk").value,si:$("si").value,think:$("think").value,kv:$("kv").value,
-    tau:$("tau").value,margin:$("margin").value,warm:$("warm").value,temp:$("temp").value,
+    tau:$("tau").value,margin:$("margin").value,warm:$("warm").value,temp:$("temp").value,sandk:$("sandk").value,
     n:$("ntok").value,gsm_idx:mode==="gsm"?(gsmIdx++):0,prompt:mode==="custom"?pTxt:""
   });
   es=new EventSource("/stream?"+q.toString());
@@ -858,6 +883,7 @@ def cfg_from_q(q):
         expert_tau=float(q.get("tau", DEFAULTS["expert_tau"])),
         draft_margin=float(q.get("margin", DEFAULTS["draft_margin"])),
         warm_ratio=(q.get("warm", DEFAULTS["warm_ratio"]) if str(q.get("warm", DEFAULTS["warm_ratio"])).lower() == "auto" else float(q.get("warm", DEFAULTS["warm_ratio"]))),
+        sandwich_k=(int(q["sandk"]) if q.get("sandk") else (None if "sandk" in q else DEFAULTS.get("sandwich_k"))),
     )
 
 
@@ -930,7 +956,7 @@ class Handler(BaseHTTPRequestHandler):
                         text_in = q.get("prompt", "Why is the sky blue?")
                     msgs = list(STATE["msgs"]) + [{"role": "user", "content": text_in}]
                     ids = build_turn_ids(eng.tok, msgs, text_in, eng._prefix_ids, cont, think=cfg["think"])
-                    kv_mode = "3:1 DeltaNet BF16 + KV" if cfg["model"] in ("qwen397b", "35b", "80b") else "Native KV"
+                    kv_mode = "3:1 Sliding-512 + Global KV · V2 Sparse" if "ergo" in resolve_model(cfg["model"]).lower() else ("3:1 DeltaNet BF16 + KV" if cfg["model"] in ("qwen397b", "35b", "80b") else "Native KV")
                     mem0 = system_memory()
                     evq.put(dict(type="info", msg="Prefilling...", ram=ram_s(), ctx=len(ids), kv_mode=kv_mode, prompt_preview=preview,
                                  active_gb=round(mx.get_active_memory() / (1024 ** 3), 1),
@@ -947,6 +973,8 @@ class Handler(BaseHTTPRequestHandler):
                         if ev["type"] == "prefill":
                             evq.put(ev)
                         elif ev["type"] == "token":
+                            if "<ctrl" in ev["text"]:
+                                ev["text"] = re.sub(r"<ctrl\d+>", "", ev["text"])
                             full_text += ev["text"]
                             ev["ram"] = ram_s()
                             if ev["tokens"] == 1 or ev["tokens"] % 8 == 0:
@@ -1154,13 +1182,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(404); self.end_headers()
 
 
-def run_server(host="127.0.0.1", port=8765, model=None, draft=None, headroom=None, sync=None, expert_tau=None, draft_margin=None, warm_ratio=None):
+def run_server(host="127.0.0.1", port=8765, model=None, draft=None, headroom=None, sync=None, expert_tau=None, draft_margin=None, warm_ratio=None, sandwich_k=None):
     global HTML
     if model:
         DEFAULTS["model"] = model
-        if model not in MODELS:
+        if model in MODELS:
+            for alias in MODELS:
+                HTML = HTML.replace(f'<option value="{alias}" selected>', f'<option value="{alias}">')
+            HTML = HTML.replace(f'<option value="{model}">', f'<option value="{model}" selected>')
+        else:
             MODELS["custom"] = model
-            HTML = HTML.replace('<option value="qwen397b" selected>', f'<option value="custom" selected>{model.split("/")[-1]}</option><option value="qwen397b">')
+            HTML = HTML.replace('<option value="ergo" selected>', f'<option value="custom" selected>{model.split("/")[-1]}</option><option value="ergo">')
+    if sandwich_k is not None:
+        DEFAULTS["sandwich_k"] = None if str(sandwich_k).lower() in ("none", "0", "") else int(sandwich_k)
     if draft is not None:
         DEFAULTS["draft"] = draft
     if headroom is not None:

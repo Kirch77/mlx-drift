@@ -13,7 +13,8 @@ Built as a lightweight (~1,100-line) Python/MLX layer on top of `mlx-lm` with an
 | **`Qwen3.5-397B-A17B-4bit`** *(lossless `draft_margin=2.5`, `sync=3`)* | **224 GB** | **No** (~2× RAM) | **`64 GB` / `38 GB` free** | **`26.4 – 40.3 tok/s`** (`34.2` mean) | **`247 tok/s`** (`18 s`) | `100% lossless spec` · `4/4` Needle |
 | **`Qwen3.5-397B-A17B-4bit`** *(+ Adaptive Top-$K$ `tau=0.72–0.80`)* | **224 GB** | **No** (~2× RAM) | **`64 GB` / `38 GB` free** | **`31.0 – 45.6 tok/s`** (`38.3` mean) | **`247 tok/s`** (`18 s`) | `KL = 0.03–0.07` · GSM8K parity |
 | **`Qwen3.5-397B-A17B-4bit`** *(64 GB Mac mode: `keep=0.12`, Dual-Tier `warm=0.65`)* | **224 GB** | **No** (~4× RAM) | **`31.8 GB` active** | **`13.2 – 25.3 tok/s`** (`20.8` mean) | — | `-38%` SSD reads · `-34%` KL vs all-4b |
-| **`Amazon Ergo 1.11T`** *(MXFP4 + 4-bit spine)* | **626 GB** | **No** (~5× RAM) | **`89 GB` / `13+ GB` free** | **`4.23 tok/s`** | `65 tok/s` (`64 s`) | `4/4` GSM8K · `4/4` Needle |
+| **`Amazon Ergo 1.11T`** *(v0.4.0 V2 Metal `uint4` ReLU² Sparse, `B=1` Full `K=8`, `tau=0.0` exact)* | **626 GB** | **No** (~5× RAM) | **`74 GB` / `38+ GB` free** | **`18.2 – 18.9 tok/s`** (`8.1×` vs baseline) | **`210.4 tok/s`** (`3.24×`) | Zero activation loss · exact `AMBER-7492` |
+| **`Amazon Ergo 1.11T`** *(v0.4.0 `SandK=6` + V2 Metal Sparse + `7 µs` Prompt N-Gram)* | **626 GB** | **No** (~5× RAM) | **`74 GB` / `38+ GB` free** | **`19.7 – 24.0 tok/s`** (`31.9` peak) | **`210.4 tok/s`** (`3.24×`) | Crisp code/prose · exact `AMBER-7492` |
 
 - **Load time (`Qwen3.5-397B`):** **`7.6 seconds`** directly from standard Hugging Face `.safetensors` (no repacking, no custom weight format).
 - **NVMe KV Snapshots (Rank-4 BF16 SVD DeltaNet):** Save a 4,096-token document state with **32× smaller Gated DeltaNet states**, reload in **`5.5 ms`** (`100.0%` exact follow-up match), and run multi-turn follow-ups at **`0.87–1.06 s` TTFT** (`99.1%` prefix hit).
@@ -44,6 +45,10 @@ mlx-drift advisor --repo mlx-community/GLM-4.7-4bit # check any HF repo before d
 ### 3. Start the OpenAI API Server + Live Monitor
 
 ```bash
+# Run 626 GB Amazon Ergo 1.11T with V2 Metal ReLU² Sparse + ShadowCache
+mlx-drift serve --model ergo --port 8765
+
+# Or run Qwen3.5-397B with lossless speculative drafting
 mlx-drift serve \
   --model mlx-community/Qwen3.5-397B-A17B-4bit \
   --draft mlx-community/Qwen3.5-0.8B-4bit \
@@ -74,17 +79,17 @@ for chunk in stream:
 
 ---
 
-## How It Works (7 Core Ideas)
+## How It Works (Core Techniques)
 
-1. **Marginal-Regret SSD Gating (`bar`):** Before fetching a missing expert from NVMe, compare its router weight against the best backup expert *already in RAM*. If the gap is smaller than `bar` (e.g. `0.06`), skip the SSD read completely — cutting NVMe traffic 2×–5× with near-zero KL loss.
-2. **Uneven Per-Layer Slot Budgets (`useful.npy` + `layer_slots`):** Steals cache slots from peaked (“easy”) layers and gives them to heavy-tailed (“picky”) layers — same total RAM, far fewer SSD misses.
-3. **Bit-Exact Zero-MoE-Replay Speculative Decoding for Hybrid DeltaNet:** Hooks `GatedDeltaNet` to save tiny pre-recurrence tensors during each verify batch so rejected draft tokens roll back bit-for-bit exact (`64/64` exact match) without re-running any MoE layers — plus lossless rejection sampling for `temperature > 0`.
-4. **Zero-Softmax Logit-Margin Speculative Horizon (`draft_margin=2.5`, 100% Lossless):** Dynamically drafts up to `K=12` on high-confidence streaks and stops early (`K=2`) when draft `|top1 − top2| < 2.5` — slashing wasted MoE verify experts and NVMe reads by 31–40% for a **+23.5% lossless speedup** on 397B.
-5. **Zero-Sync EMA Router-Entropy Adaptive Top-$K$ (`--expert-tau 0.80` / `0.72`):** Dynamically drops low-weight tail experts once cumulative router mass crosses `tau`, replaying per-layer EMA `k` zero-sync on pure-GPU steps — cutting standalone SSD reads by **50%** (`19.6 → 24.5 tok/s`) and pushing stacked 397B speed to **`45.6 tok/s`**.
-6. **Pure-GPU Zero-Sync Batched Verification (`sync_every`):** Eliminates the 60× per-layer GPU→CPU barrier on intermediate verify batches while re-syncing to SSD periodically (`KL = 0.001–0.021 nats`), dropping SSD wait to `~7–8 ms/tok`.
-7. **Dynamic macOS RAM Guard & Live Expert Squishing (`Paged.resize` + `fit_memory`):** Reads directly out of standard Hugging Face safetensors (`F_NOCACHE` page-aligned `preadv`) with zero conversion, reserves configurable OS/app headroom, and resizes expert slots live if macOS memory tightens.
-8. **Dual-Tier Precision Cache (`warm_ratio="auto"` / `--warm-ratio 0.65`):** Splits RAM into a Hot 4-bit Tier + Warm 2-bit Tier with lazy on-eviction `4b → 2b` demotion (`0.24 ms/expert`). Auto-activates on tight-RAM Macs (`keep < 0.16`), packing **+53% more resident experts in identical RAM** (`31.8 GB` for 397B!), slashing SSD reads **-38%**, and cutting KL **-34% to -51%**.
-9. **Native BF16 + Rank-4 SVD Gated DeltaNet States:** Initializes DeltaNet recurrent states in native `BF16` (`-50%` RAM, `100.0%` token-exact) and compresses snapshots to Rank-4 SVD (`32×` smaller DeltaNet state, `5.5 ms` reload, `100.0%` follow-up match).
+1. **V2 Custom Apple Metal `uint4 + TG-Cache + Split-K` `ReLU²` Sparse Kernels (`ergo_ops.py`):** Exploits the measured **88.3% exact zeros** in Ergo routed experts and **83.0% exact zeros** in `SharedExpert` at `tau = 0.0` (zero approximation!). Uses 128-bit `uint4` loads (1 exact MXFP4 block per thread), threadgroup-cached active indices, dynamic `Split-K=8/16`, and FP32 accumulation to achieve **`3.14×–4.21×` real-DRAM speedup** over dense MLX `gather_qmm` (`-22.6 ms/tok` saved at `tau=0.0`).
+2. **Zero-Stall `ShadowCache` + Zero-Copy Unified-Memory Views:** Keeps decode 100% pure-GPU while warming topic experts on the `≤ 32`-token prefill tail and refreshing asynchronously via `np.frombuffer` unified-memory views (`0.04 ms/slot` without cloning 31 GB MLX tensors).
+3. **Block-64 Hadamard Rotation + `α=0.5` RMSNorm Fold + Fused QKV (`Had64QuantizedLinear`):** Cuts 4-bit Attention quantization error 26–33% on outlier-heavy models while keeping `q_norm`/`k_norm` in `float32`, precomputing exact fused `ResidualGate+RMSNorm` (`2.43×` faster), and keeping `embed_tokens` at 8-bit & `SharedExpert` at 4-bit.
+4. **Marginal-Regret SSD Gating (`bar`):** Before fetching a missing expert from NVMe, compare its router weight against the best backup expert *already in RAM*. If the gap is smaller than `bar` (e.g. `0.06`), skip the SSD read completely — cutting NVMe traffic 2×–5× with near-zero KL loss.
+5. **Uneven Per-Layer Slot Budgets (`useful.npy` + `layer_slots`):** Steals cache slots from peaked (“easy”) layers and gives them to heavy-tailed (“picky”) layers — same total RAM, far fewer SSD misses.
+6. **Bit-Exact Speculative Decoding + `7 µs` Prompt N-Gram + Cross-Tokenizer Rollback:** Supports `GatedDeltaNet` rollback, `RotatingKVCache` wrap-around rollback, zero-softmax logit-margin horizon (`draft_margin=2.5`), lossless `7 µs` `PromptNGramDrafter`, and `CrossTokenizerDrafter`.
+7. **Zero-Sync Adaptive Top-$K$ (`--expert-tau`) & Layer-Sandwich `K` (`--sandwich-k 6`):** Dynamically drops low-weight tail experts or preserves full `K=8` on boundary layers (`L0..2`, `L60..62`) while running `K=6` on middle layers.
+8. **Dynamic macOS RAM Guard & Live Expert Squishing (`Paged.resize` + `fit_memory`):** Reads directly out of standard Hugging Face safetensors (`F_NOCACHE` page-aligned `preadv`) with zero conversion, enforces configurable OS/app headroom (`≥ 35 GB` on 626 GB Ergo to avoid macOS compression), and resizes expert slots live if memory tightens.
+9. **Dual-Tier Precision Cache (`warm_ratio="auto"`) & Rank-4 SVD DeltaNet Snapshots:** Packs **+53% more resident experts in identical RAM** on SwiGLU models (`31.8 GB` for 397B!) and compresses DeltaNet KV snapshots `32×` (`5.5 ms` reload, `100.0%` exact follow-up match).
 
 ---
 

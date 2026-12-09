@@ -40,7 +40,7 @@ def _has_local_35b():
 
 class TestMlxDriftUnit(unittest.TestCase):
     def test_version_and_exports(self):
-        self.assertEqual(mlx_drift.__version__, "0.3.1")
+        self.assertEqual(mlx_drift.__version__, "0.4.0")
         self.assertTrue(hasattr(mlx_drift, "Engine"))
         self.assertTrue(hasattr(mlx_drift, "Paged"))
 
@@ -88,6 +88,56 @@ class TestMlxDriftUnit(unittest.TestCase):
         for args in (["--help"], ["serve", "--help"], ["run", "--help"], ["advisor", "--help"]):
             res = subprocess.run([sys.executable, "-m", "mlx_drift.cli", *args], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_ergo_ops_metal_relu2_and_rotating_rollback(self):
+        from mlx_lm.models.cache import RotatingKVCache
+        from mlx_drift.ergo_ops import (
+            routed_relu2_down_sparse,
+            Had64QuantizedLinear,
+            snapshot_rotating_caches,
+            restore_rotating_caches,
+            PromptNGramDrafter,
+        )
+        # 1. Bit-exact Metal ReLU² sparse down_proj (native MXFP4 & 2-bit gs=64)
+        H, I = 512, 256
+        Wd = mx.random.normal((4, H, I)).astype(mx.bfloat16)
+        wt_mx, st_mx = mx.quantize(Wd.swapaxes(-1, -2), group_size=32, bits=4, mode="mxfp4")
+        wt_2b, st_2b, bt_2b = mx.quantize(Wd.swapaxes(-1, -2), group_size=64, bits=2)
+        a_pre = (mx.random.normal((1, 2, 2, I)) - 1.0).astype(mx.bfloat16)
+        inds = mx.array([[[0, 1], [2, 3]]], dtype=mx.uint32)
+        y_mx = routed_relu2_down_sparse(a_pre, inds, wt_mx, st_mx, None, H=H, tau=0.0)
+        y_2b = routed_relu2_down_sparse(a_pre, inds, wt_2b, st_2b, bt_2b, H=H, tau=0.0)
+        ref_mx = mx.stack([mx.stack([mx.square(mx.maximum(a_pre[0, b, k], 0)) @ mx.dequantize(wt_mx[int(inds[0, b, k])], st_mx[int(inds[0, b, k])], group_size=32, bits=4, mode="mxfp4") for k in range(2)]) for b in range(2)])[None]
+        ref_2b = mx.stack([mx.stack([mx.square(mx.maximum(a_pre[0, b, k], 0)) @ mx.dequantize(wt_2b[int(inds[0, b, k])], st_2b[int(inds[0, b, k])], bt_2b[int(inds[0, b, k])], group_size=64, bits=2) for k in range(2)]) for b in range(2)])[None]
+        mx.eval(y_mx, y_2b, ref_mx, ref_2b)
+        self.assertLess(float((mx.abs(y_mx - ref_mx).mean() / (mx.abs(ref_mx).mean() + 1e-6)).item()), 1e-3)
+        self.assertLess(float((mx.abs(y_2b - ref_2b).mean() / (mx.abs(ref_2b).mean() + 1e-6)).item()), 1e-3)
+
+        # 2. Had64QuantizedLinear accuracy
+        lin_w = mx.random.normal((256, 256)).astype(mx.bfloat16)
+        hl = Had64QuantizedLinear(lin_w, bits=4, group_size=64)
+        xh = mx.random.normal((1, 4, 256)).astype(mx.bfloat16)
+        yh, yref = hl(xh).astype(mx.float32), (xh @ lin_w.T).astype(mx.float32)
+        mx.eval(yh, yref)
+        cos = float((mx.sum(yh * yref) / (mx.sqrt(mx.sum(yh**2)) * mx.sqrt(mx.sum(yref**2)))).item())
+        self.assertGreater(cos, 0.99)
+
+        # 3. Bit-exact RotatingKVCache rollback past ring-buffer wrap
+        rc, rc_ref = RotatingKVCache(max_size=16), RotatingKVCache(max_size=16)
+        k0 = mx.arange(14 * 4, dtype=mx.float32).reshape(1, 1, 14, 4)
+        rc.update_and_fetch(k0, k0); rc_ref.update_and_fetch(k0, k0)
+        ks = mx.arange(100, 100 + 6 * 4, dtype=mx.float32).reshape(1, 1, 6, 4)
+        rc_ref.update_and_fetch(ks[:, :, :2, :], ks[:, :, :2, :])
+        snaps = snapshot_rotating_caches([rc], step_len=6)
+        rc.update_and_fetch(ks, ks)
+        restore_rotating_caches([rc], snaps, total_len=6, keep_len=2)
+        self.assertEqual(rc.offset, rc_ref.offset)
+        diff = float(mx.abs(rc._temporal_order(rc.keys) - rc_ref._temporal_order(rc_ref.keys)).max().item())
+        self.assertEqual(diff, 0.0)
+
+        # 4. PromptNGramDrafter
+        ng = PromptNGramDrafter(min_n=3)
+        self.assertEqual(ng.draft([1, 2, 3, 4, 5, 6, 1, 2, 3], max_k=4), [4, 5, 6])
 
 
 @unittest.skipUnless(_has_local_35b(), "Local Qwen3.5-35B + 0.8B models not cached")

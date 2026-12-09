@@ -23,7 +23,7 @@ def main(argv=None):
 
     # serve
     p_srv = sub.add_parser("serve", help="Start OpenAI-compatible /v1 API server + Live Monitor")
-    p_srv.add_argument("--model", type=str, default=None, help="Default HF repo ID or alias (qwen397b, 80b, 35b)")
+    p_srv.add_argument("--model", type=str, default=None, help="Default HF repo ID or alias (ergo, qwen397b, 80b, 35b)")
     p_srv.add_argument("--draft", type=str, default=None, help="Optional speculative draft HF repo ID or alias (0.8b, 2b, '')")
     p_srv.add_argument("--port", type=int, default=8765)
     p_srv.add_argument("--host", type=str, default="127.0.0.1")
@@ -32,6 +32,7 @@ def main(argv=None):
     p_srv.add_argument("--expert-tau", type=float, default=None, help="Router-entropy Adaptive Top-K threshold (1.0=exact, 0.80=fast, 0.72=turbo)")
     p_srv.add_argument("--draft-margin", type=float, default=None, help="Speculative draft logit-margin cutoff (default 2.5; 0=fixed K)")
     p_srv.add_argument("--warm-ratio", type=str, default=None, help="Dual-Tier Warm 2-bit RAM fraction ('auto', 0.0=all 4-bit, 0.5-0.65=Dual-Tier)")
+    p_srv.add_argument("--sandwich-k", type=str, default=None, help="Layer-Sandwich middle-layer K (e.g. 6 for Ergo 20+ tok/s, or 'none' for full K)")
 
     # calibrate
     p_cal = sub.add_parser("calibrate", help="Run 20s auto-calibration (saves useful.npy + profile.json)")
@@ -50,6 +51,9 @@ def main(argv=None):
     p_run.add_argument("--expert-tau", type=float, default=1.0, help="Router-entropy Adaptive Top-K threshold (1.0=exact, 0.80=fast, 0.72=turbo)")
     p_run.add_argument("--draft-margin", type=float, default=2.5, help="Speculative draft logit-margin cutoff (default 2.5; 0=fixed K)")
     p_run.add_argument("--warm-ratio", type=str, default="auto", help="Dual-Tier Warm 2-bit RAM fraction ('auto', 0.0=all 4-bit, 0.5-0.65=Dual-Tier)")
+    p_run.add_argument("--sandwich-k", type=int, default=None, help="Layer-Sandwich middle-layer K (e.g. 6 for Ergo 20+ tok/s)")
+    p_run.add_argument("--shadow-cache", action="store_true", help="Enable Zero-Stall ShadowCache pure-GPU decode")
+    p_run.add_argument("--relu2-tau", type=float, default=0.0, help="ReLU² Metal sparse threshold (0.0=bit-exact zeros)")
 
     args = ap.parse_args(argv)
 
@@ -59,7 +63,7 @@ def main(argv=None):
     elif args.cmd == "serve":
         from .server import run_server
         run_server(host=args.host, port=args.port, model=args.model, draft=args.draft, headroom=args.headroom, sync=args.sync,
-                   expert_tau=args.expert_tau, draft_margin=args.draft_margin, warm_ratio=args.warm_ratio)
+                   expert_tau=args.expert_tau, draft_margin=args.draft_margin, warm_ratio=args.warm_ratio, sandwich_k=args.sandwich_k)
     elif args.cmd == "calibrate":
         from .engine import Engine
         eng = Engine(args.model, headroom_gb=args.headroom)
@@ -70,8 +74,25 @@ def main(argv=None):
             eng.close()
     elif args.cmd == "run":
         from .engine import Engine
-        eng = Engine(args.model, headroom_gb=args.headroom, draft_model=args.draft,
-                     expert_tau=args.expert_tau, draft_margin=args.draft_margin, warm_ratio=args.warm_ratio)
+        from .server import resolve_model
+        m_id = resolve_model(args.model)
+        is_ergo = "ergo" in m_id.lower()
+        eng = Engine(
+            m_id,
+            headroom_gb=args.headroom or (35.0 if is_ergo else None),
+            draft_model=args.draft,
+            expert_tau=args.expert_tau,
+            draft_margin=args.draft_margin,
+            warm_ratio=0.0 if is_ergo else args.warm_ratio,
+            shadow_cache=args.shadow_cache or is_ergo,
+            sync_every=9999 if is_ergo else None,
+            bar=0.04 if is_ergo else None,
+            prompt_bar=1.0 if is_ergo else None,
+            chunk=256 if is_ergo else 32,
+            prefill_k_bulk=4 if is_ergo else None,
+            sandwich_k=args.sandwich_k,
+            relu2_tau=args.relu2_tau,
+        )
         try:
             text = " ".join(args.prompt) or "Why is the sky blue? Answer in three sentences."
             try:
