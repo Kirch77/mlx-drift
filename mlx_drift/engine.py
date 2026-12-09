@@ -1544,12 +1544,20 @@ class Engine:
                     self.draft_model(mx.array([ids[di:di + 512]]), cache=d_cache)
                 mx.eval([x for c in d_cache for x in (getattr(c, "cache", None) or [c.keys, c.values]) if x is not None])
                 t1, reads1, read_s1, waited1 = time.perf_counter(), self.reads, self.read_seconds, self.waited_for
+            detok = getattr(self.tok, "detokenizer", None)
+            if detok is not None:
+                detok.reset()
             def _emit_tok(tk):
                 out.append(tk)
+                if detok is not None:
+                    detok.add_token(tk)
+                    seg = detok.last_segment
+                else:
+                    seg = self.tok.decode([tk])
                 dt = max(time.perf_counter() - t1, 1e-6)
                 made = len(out)
                 gen = made - 1
-                return dict(type="token", token=tk, text=self.tok.decode([tk]), tokens=made, prefix_hit=prefix_hit,
+                return dict(type="token", token=tk, text=seg, tokens=made, prefix_hit=prefix_hit,
                             first_token_seconds=t1 - t0, tokens_per_second=(gen / dt) if gen else 0.0,
                             MB_per_token=(self.reads - reads1) * (self.record_bytes + self.pad) / max(gen, 1) / 1e6,
                             read_ms_per_token=1e3 * (self.read_seconds - read_s1) / max(gen, 1),
@@ -1673,6 +1681,19 @@ class Engine:
                             self._pure_gpu_step = False
                         cached_ids.append(token)
                         token = nxt
+            if detok is not None:
+                detok.finalize()
+                if detok.last_segment:
+                    dt = max(time.perf_counter() - t1, 1e-6)
+                    made_f = len(out)
+                    gen_f = max(made_f - 1, 1)
+                    yield dict(type="token", token=out[-1] if out else -1, text=detok.last_segment, tokens=made_f, prefix_hit=prefix_hit,
+                               first_token_seconds=t1 - t0, tokens_per_second=(gen_f / dt),
+                               MB_per_token=(self.reads - reads1) * (self.record_bytes + self.pad) / gen_f / 1e6,
+                               read_ms_per_token=1e3 * (self.read_seconds - read_s1) / gen_f,
+                               kv_gb=_kv_gb(),
+                               spec_accept=(spec_acc / spec_draft) if spec_draft else None,
+                               spec_avg_k=(spec_draft / spec_steps) if spec_steps else None)
             t2, made = time.perf_counter(), max(len(out), 1)
             kv_gb = _kv_gb()
             yield dict(type="done", out=out, stats=dict(
