@@ -4,6 +4,7 @@ from .ergo_ops import (
     Had64QuantizedLinear,
     PromptNGramDrafter,
     CrossTokenizerDrafter,
+    ErgoDSparkMLX,
     routed_relu2_down_sparse,
     shared_relu2_down_4b_sparse,
     routed_input_sparse_up_mxfp4,
@@ -17,8 +18,9 @@ __all__ = [
     "Had64QuantizedLinear",
     "PromptNGramDrafter",
     "CrossTokenizerDrafter",
+    "ErgoDSparkMLX",
     "routed_relu2_down_sparse",
     "shared_relu2_down_4b_sparse",
     "routed_input_sparse_up_mxfp4",
 ]
-__version__ = "0.4.0"
+__version__ = "0.5.0"

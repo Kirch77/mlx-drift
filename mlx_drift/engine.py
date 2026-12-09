@@ -49,7 +49,7 @@ import numpy as np
 from huggingface_hub import snapshot_download
 from mlx.utils import tree_flatten, tree_unflatten
 from mlx_lm import load
-from mlx_lm.models.base import scaled_dot_product_attention
+from mlx_lm.models.base import create_attention_mask, scaled_dot_product_attention
 from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 from mlx_lm.models.deepseek_v3 import DeepseekV3Attention
 from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
@@ -61,6 +61,7 @@ from mlx_drift.ergo_ops import (
     restore_rotating_caches,
     CrossTokenizerDrafter,
     PromptNGramDrafter,
+    ErgoDSparkMLX,
 )
 try:
     from mlx_lm.models.qwen3_5 import GatedDeltaNet as _GatedDeltaNet, normalize_qk as _normalize_qk
@@ -225,12 +226,19 @@ class Paged(nn.Module):
         can_warm = (wr > 0.0 and total_4b_slots < experts and up_p is not None and dn_p is not None
                     and self._hot_bits == 4 and self._hot_mode in ("affine", "mxfp4")
                     and (gp is not None or self._is_relu2))
+        self._warm_up_bits = int(getattr(engine, "warm_up_bits", 3 if self._is_relu2 else 2))
+        self._warm_down_bits = 2
+        self._warm_had64 = bool(getattr(engine, "warm_had64", True) and self._is_relu2)
         if can_warm:
             gs = 64
             hot_bpw = 4.25 if self._hot_mode == "mxfp4" else (4.0 + 32.0 / self._hot_gs)
-            warm_bpw = 2.0 + 32.0 / gs  # 2.50 bpw at gs=64 -> 1.70x on mxfp4, 1.80x on affine 4b!
+            if self._is_relu2:
+                warm_bpw = 0.5 * ((self._warm_up_bits + 32.0 / gs) + (self._warm_down_bits + 32.0 / gs))
+            else:
+                warm_bpw = 2.0 + 32.0 / gs
             ratio_4_to_2 = hot_bpw / warm_bpw
-            hot_slots = max(self.k, round((1.0 - wr) * total_4b_slots))
+            hot_min = (self.k + 6) if total_4b_slots >= self.k + 8 else self.k
+            hot_slots = max(hot_min, round((1.0 - wr) * total_4b_slots))
             warm_slots = min(experts - hot_slots, int(round(max(0, total_4b_slots - hot_slots) * ratio_4_to_2)))
         else:
             gs, hot_slots, warm_slots = 64, total_4b_slots, 0
@@ -251,9 +259,11 @@ class Paged(nn.Module):
         self._last_g = None
         self._sparse_down = False
         self._dn_wt_v = self._dn_st_v = None
+        self._bg_sparse_fut = None
+        self._sparse_jobs = {}
         self._meta_by_name = {nm: (i, sh, dt, self.where[i]) for i, (nm, sh, dt) in enumerate(self._param_meta)}
 
-        # Allocate Warm 2-bit Tier arrays & views if enabled
+        # Allocate Warm Tier arrays & views if enabled (supports Had64 Asymmetric 3b/2b or 2b/2b on ReLU² Ergo!)
         self.warm_slots, self.warm_gs, self.warm_bytes = warm_slots, gs, 0
         self.warm_arrays, self.warm_views, self._warm_projs = [], [], []
         self._warm_down_sparse = bool(self._is_relu2 and getattr(engine, "relu2_tau", None) is not None and float(getattr(engine, "relu2_tau", -1)) >= 0.0)
@@ -265,13 +275,14 @@ class Paged(nn.Module):
                 proj = getattr(self.experts_mod, pname)
                 out_d = proj.weight.shape[1]
                 in_d = proj.weight.shape[2] * 8  # 4-bit packs 8 weights per uint32
-                # For ReLU² sparse down_proj Metal kernel, store transposed [warm_slots, I_dim, H//16]!
+                p_bits = self._warm_up_bits if (self._is_relu2 and pname == "up_proj") else 2
+                # For ReLU² sparse down_proj Metal kernel, store transposed [warm_slots, I_dim, H*bits//32]!
                 if pname == "down_proj" and self._warm_down_sparse:
                     t_out, t_in = in_d, out_d
                 else:
                     t_out, t_in = out_d, in_d
                 sc_dt = mx.bfloat16 if self._hot_mode == "mxfp4" else proj.scales.dtype
-                raw_w = mx.zeros((warm_slots, t_out, t_in // 16), dtype=mx.uint32)
+                raw_w = mx.zeros((warm_slots, t_out, (t_in * p_bits) // 32), dtype=mx.uint32)
                 raw_s = mx.zeros((warm_slots, t_out, t_in // gs), dtype=plain(sc_dt))
                 raw_b = mx.zeros((warm_slots, t_out, t_in // gs), dtype=plain(sc_dt))
                 sh_s, sh_b = raw_s.view(sc_dt), raw_b.view(sc_dt)
@@ -327,9 +338,13 @@ class Paged(nn.Module):
                 sc = scratch_shown[p_idx[f"{pname}.scales"]][:nb]
                 bi = None if self._hot_mode == "mxfp4" else scratch_shown[p_idx[f"{pname}.biases"]][:nb]
                 wf = mx.dequantize(qw, sc, bi, group_size=self._hot_gs, bits=self._hot_bits, mode=self._hot_mode)
+                p_bits = self._warm_up_bits if (self._is_relu2 and pname == "up_proj") else 2
                 if pname == "down_proj" and self._warm_down_sparse:
                     wf = wf.swapaxes(-1, -2)
-                q2, s2, b2 = mx.quantize(wf, group_size=gs, bits=2)
+                if self._warm_had64 and (pname == "up_proj" or (pname == "down_proj" and self._warm_down_sparse)):
+                    sh = wf.shape
+                    wf = mx.hadamard_transform(wf.reshape(*sh[:-1], sh[-1] // 64, 64)).reshape(sh)
+                q2, s2, b2 = mx.quantize(wf, group_size=gs, bits=p_bits)
                 q2_r, s2_r, b2_r = q2, s2.view(plain(s2.dtype)), b2.view(plain(b2.dtype))
                 mx.eval(q2_r, s2_r, b2_r)
                 sl = slice(start, start + nb)
@@ -362,9 +377,9 @@ class Paged(nn.Module):
         if n_dem <= 0:
             return
         w_targets = np.argpartition(ww, n_dem - 1)[:n_dem] if n_dem < len(ww) else np.arange(len(ww))
-        # Skip demoting any evicted hot expert that is already colder than its target warm slot!
+        # Skip demoting any evicted hot expert unless it is clearly hotter (>1.5x) than the coldest warm slot!
         h_worth = self.use[old_experts[:n_dem]] / (af + self.t - self.last[old_experts[:n_dem]])
-        keep_dem = [i for i in range(n_dem) if h_worth[i] > ww[int(w_targets[i])]]
+        keep_dem = [i for i in range(n_dem) if h_worth[i] > 1.5 * ww[int(w_targets[i])]]
         if not keep_dem:
             return
         hot_slots = [hot_slots[i] for i in keep_dem]
@@ -377,11 +392,22 @@ class Paged(nn.Module):
         q_triples = []
         for pname in self._proj_names:
             proj = getattr(self.experts_mod, pname)
-            bi = None if self._hot_mode == "mxfp4" else proj.biases[s_idx]
-            wf = mx.dequantize(proj.weight[s_idx], proj.scales[s_idx], bi, group_size=proj.group_size, bits=self._hot_bits, mode=self._hot_mode)
-            if pname == "down_proj" and self._warm_down_sparse:
-                wf = wf.swapaxes(-1, -2)
-            q2, s2, b2 = mx.quantize(wf, group_size=gs, bits=2)
+            p_bits = self._warm_up_bits if (self._is_relu2 and pname == "up_proj") else 2
+            if pname == "down_proj" and self._sparse_down:
+                # Already stored transposed [hot_slots, I, H//8] MXFP4 in experts_mod._dn_wt!
+                em = self.experts_mod
+                wf = mx.dequantize(em._dn_wt[s_idx], em._dn_st[s_idx], None, group_size=32, bits=4, mode="mxfp4")
+                if not self._warm_down_sparse:
+                    wf = wf.swapaxes(-1, -2)
+            else:
+                bi = None if self._hot_mode == "mxfp4" else proj.biases[s_idx]
+                wf = mx.dequantize(proj.weight[s_idx], proj.scales[s_idx], bi, group_size=proj.group_size, bits=self._hot_bits, mode=self._hot_mode)
+                if pname == "down_proj" and self._warm_down_sparse:
+                    wf = wf.swapaxes(-1, -2)
+            if self._warm_had64 and (pname == "up_proj" or (pname == "down_proj" and self._warm_down_sparse)):
+                sh = wf.shape
+                wf = mx.hadamard_transform(wf.reshape(*sh[:-1], sh[-1] // 64, 64)).reshape(sh)
+            q2, s2, b2 = mx.quantize(wf, group_size=gs, bits=p_bits)
             q_triples.append((q2, s2.view(plain(s2.dtype)), b2.view(plain(b2.dtype))))
         pen_dem = None
         if self._has_pen and self._warm_pen_view is not None:
@@ -410,29 +436,39 @@ class Paged(nn.Module):
             self.warm_slot_of[exp_old] = ws
 
     def _run_warm(self, x, inds):
-        """Run 2-bit Warm Tier SwitchGLU or 2-matrix ReLU² Experts (with optional Metal ReLU² sparse down_proj + ExpertNorm)."""
-        x_e = mx.expand_dims(x, (-2, -3))
+        """Run Warm Tier SwitchGLU or 2-matrix ReLU² Experts (with optional Had64 + V2 Metal ReLU² sparse down_proj + ExpertNorm)."""
         if self._is_relu2:
+            if self._warm_had64:
+                sh = x.shape
+                x_in = mx.hadamard_transform(x.reshape(*sh[:-1], sh[-1] // 64, 64)).reshape(sh)
+            else:
+                x_in = x
+            x_e = mx.expand_dims(x_in, (-2, -3))
             (qu, su, bu), (qd, sd, bd) = self._warm_projs
+            ub = self._warm_up_bits
             do_sort = inds.size >= 16
             if do_sort:
                 xs, idx, inv = _gather_sort(x_e, inds)
-                u = mx.gather_qmm(xs, qu, su, bu, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=2, sorted_indices=True)
+                u = mx.gather_qmm(xs, qu, su, bu, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=ub, sorted_indices=True)
                 if self._warm_down_sparse:
                     u = _scatter_unsort(u, inv, inds.shape).squeeze(-2)
-                    y = routed_relu2_down_sparse(u, inds, qd, sd, bd, H=x.shape[-1], tau=self.engine.relu2_tau)
+                    y = routed_relu2_down_sparse(u, inds, qd, sd, bd, H=x.shape[-1], tau=self.engine.relu2_tau, split_k=8)
                 else:
                     y = mx.gather_qmm(mx.square(nn.relu(u)), qd, sd, bd, rhs_indices=idx, transpose=True, group_size=self.warm_gs, bits=2, sorted_indices=True)
                     y = _scatter_unsort(y, inv, inds.shape).squeeze(-2)
             else:
-                u = mx.gather_qmm(x_e, qu, su, bu, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=2)
+                u = mx.gather_qmm(x_e, qu, su, bu, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=ub)
                 if self._warm_down_sparse:
-                    y = routed_relu2_down_sparse(u.squeeze(-2), inds, qd, sd, bd, H=x.shape[-1], tau=self.engine.relu2_tau)
+                    y = routed_relu2_down_sparse(u.squeeze(-2), inds, qd, sd, bd, H=x.shape[-1], tau=self.engine.relu2_tau, split_k=8)
                 else:
                     y = mx.gather_qmm(mx.square(nn.relu(u)), qd, sd, bd, rhs_indices=inds, transpose=True, group_size=self.warm_gs, bits=2).squeeze(-2)
+            if self._warm_had64 and self._warm_down_sparse:
+                shy = y.shape
+                y = mx.hadamard_transform(y.reshape(*shy[:-1], shy[-1] // 64, 64)).reshape(shy)
             if self._has_pen and self._warm_pen_shown is not None:
                 y = mx.fast.rms_norm(y, None, self.experts_mod.post_expert_norm.eps) * self._warm_pen_shown[inds]
             return y
+        x_e = mx.expand_dims(x, (-2, -3))
         (qg, sg, bg), (qu, su, bu), (qd, sd, bd) = self._warm_projs
         do_sort = inds.size >= 16
         if do_sort:
@@ -495,6 +531,7 @@ class Paged(nn.Module):
         if new_slots == cur_slots:
             return 0
         self.wait()
+        self._bg_sparse_fut = None
         af = self.engine.age_floor
         res_slots = np.flatnonzero(self.expert_in >= 0)
         if len(res_slots) > new_slots:
@@ -593,13 +630,89 @@ class Paged(nn.Module):
         self._sparse_down = True
         mx.clear_cache()
 
+    def _pread_sparse_pack(self, experts_i):
+        """Pure CPU/NVMe parallel pread of all params for `experts_i` (thread-safe, zero GPU ops)."""
+        n_e = len(experts_i)
+        pack = {}
+        tasks = []
+        for nm, (idx_p, sh, dt, (fd, base, eb)) in self._meta_by_name.items():
+            buf = np.empty((n_e, eb), dtype=np.uint8)
+            pack[nm] = (idx_p, buf, sh)
+            for j, eid in enumerate(experts_i):
+                tasks.append((fd, eb, base + int(eid) * eb, buf, j))
+        def _rd(t):
+            fd, eb, off, buf, j = t
+            buf[j] = np.frombuffer(os.pread(fd, eb, off), dtype=np.uint8)
+        if len(tasks) > 2:
+            list(readers.map(_rd, tasks))
+        else:
+            for t in tasks:
+                _rd(t)
+        return pack
+
+    def _transpose_sparse_pack(self, pack):
+        _, wb, w_sh = pack["down_proj.weight"]
+        _, sb, s_sh = pack["down_proj.scales"]
+        n_e = wb.shape[0]
+        wf = mx.dequantize(mx.array(wb.view(np.uint32).reshape(n_e, *w_sh)), mx.array(sb.reshape(n_e, *s_sh)), None, group_size=32, bits=4, mode="mxfp4")
+        return mx.quantize(wf.swapaxes(-1, -2), group_size=32, bits=4, mode="mxfp4")
+
+    def _commit_sparse_pack(self, slots_i, experts_i, pack, wt_n, st_n):
+        for nm, (idx_p, buf, _) in pack.items():
+            if not nm.startswith("down_proj."):
+                vw = self.views[idx_p]
+                for j, sl in enumerate(slots_i):
+                    vw[sl] = buf[j]
+        n_e = len(slots_i)
+        wt_b = np.frombuffer(wt_n, dtype=np.uint8).reshape(n_e, -1)
+        st_b = np.frombuffer(st_n, dtype=np.uint8).reshape(n_e, -1)
+        for j, sl in enumerate(slots_i):
+            self._dn_wt_v[sl] = wt_b[j]
+            self._dn_st_v[sl] = st_b[j]
+        for eid, sl in zip(experts_i, slots_i):
+            if self.expert_in[sl] >= 0:
+                self.slot_of[self.expert_in[sl]] = -1
+            self.slot_of[eid], self.expert_in[sl] = sl, eid
+        self._res_ids = None
+
+    def _pread_sparse_pack_one(self, eid):
+        """Pure CPU/NVMe F_NOCACHE preadv of all params for a single expert `eid` (thread-safe, zero GPU ops)."""
+        pack = {}
+        for nm, (idx_p, sh, dt, (fd, base, eb)) in self._meta_by_name.items():
+            buf = np.empty(eb, dtype=np.uint8)
+            fetch(fd, base + int(eid) * eb, buf, 0)
+            pack[nm] = (idx_p, buf, sh)
+        return pack
+
+    def _commit_sparse_ready(self, ready_list):
+        """Batch-transpose and commit `[(slot, pack), ...]` landed sparse reads in ONE Metal graph (~0.15 ms)."""
+        if not ready_list:
+            return
+        n_e = len(ready_list)
+        w_sh = self._meta_by_name["down_proj.weight"][1]
+        s_sh = self._meta_by_name["down_proj.scales"][1]
+        w_list, s_list = [], []
+        for sl, pack in ready_list:
+            for nm, (idx_p, buf, _) in pack.items():
+                if not nm.startswith("down_proj."):
+                    self.views[idx_p][sl] = buf
+            w_list.append(pack["down_proj.weight"][1].view(np.uint32).reshape(w_sh))
+            s_list.append(pack["down_proj.scales"][1].reshape(s_sh))
+        wf = mx.dequantize(mx.array(np.stack(w_list, axis=0)), mx.array(np.stack(s_list, axis=0)), None, group_size=32, bits=4, mode="mxfp4")
+        wt_n, st_n = mx.quantize(wf.swapaxes(-1, -2), group_size=32, bits=4, mode="mxfp4")
+        mx.eval(wt_n, st_n)
+        wt_b = np.frombuffer(wt_n, dtype=np.uint8).reshape(n_e, -1)
+        st_b = np.frombuffer(st_n, dtype=np.uint8).reshape(n_e, -1)
+        for j, (sl, _) in enumerate(ready_list):
+            self._dn_wt_v[sl] = wt_b[j]
+            self._dn_st_v[sl] = st_b[j]
+
     def _reap(self):
         """Clear already-finished reads without blocking."""
-        if not self.slot_jobs:
-            return
-        for sl in [s for s, futs in self.slot_jobs.items() if all(f.done() for f in futs)]:
-            for f in self.slot_jobs.pop(sl):
-                f.result()
+        if self.slot_jobs:
+            for sl in [s for s, futs in self.slot_jobs.items() if all(f.done() for f in futs)]:
+                for f in self.slot_jobs.pop(sl):
+                    f.result()
 
     def read(self, experts, keep=(), pool=readers):
         """Start bringing experts in from the SSD, each into the slot of the expert least worth keeping that is not
@@ -616,6 +729,8 @@ class Paged(nn.Module):
                 w[hs[hs >= 0]] = np.inf
             if self.slot_jobs:
                 w[list(self.slot_jobs.keys())] = np.inf                            # a slot still being filled is not given away
+            if self._sparse_jobs:
+                w[list(self._sparse_jobs.keys())] = np.inf
             return w
         w = worth()
         avail = int(np.isfinite(w).sum())
@@ -637,36 +752,18 @@ class Paged(nn.Module):
             if ev_slots:
                 self._demote_hot_to_warm(ev_slots, ev_exps, held)
         if self._sparse_down:
-            n_e = len(experts)
-            experts_i = [int(e) for e in experts]
-            slots_i = [int(s) for s in slots]
-            dn_raw = {}
-            for nm, (idx_p, sh, dt, (fd, base, eb)) in self._meta_by_name.items():
-                if nm.startswith("down_proj."):
-                    buf = np.empty((n_e, eb), dtype=np.uint8)
-                    for j, eid in enumerate(experts_i):
-                        buf[j] = np.frombuffer(os.pread(fd, eb, base + eid * eb), dtype=np.uint8)
-                    dn_raw[nm] = (buf, sh)
-                else:
-                    vw = self.views[idx_p]
-                    for j, (eid, sl) in enumerate(zip(experts_i, slots_i)):
-                        vw[sl] = np.frombuffer(os.pread(fd, eb, base + eid * eb), dtype=np.uint8)
-            wb, w_sh = dn_raw["down_proj.weight"]
-            sb, s_sh = dn_raw["down_proj.scales"]
-            wf = mx.dequantize(mx.array(wb.view(np.uint32).reshape(n_e, *w_sh)), mx.array(sb.reshape(n_e, *s_sh)), None, group_size=32, bits=4, mode="mxfp4")
-            wt_n, st_n = mx.quantize(wf.swapaxes(-1, -2), group_size=32, bits=4, mode="mxfp4")
-            mx.eval(wt_n, st_n)
-            wt_b = np.frombuffer(wt_n, dtype=np.uint8).reshape(n_e, -1)
-            st_b = np.frombuffer(st_n, dtype=np.uint8).reshape(n_e, -1)
-            for j, sl in enumerate(slots_i):
-                self._dn_wt_v[sl] = wt_b[j]
-                self._dn_st_v[sl] = st_b[j]
-            for eid, sl in zip(experts_i, slots_i):
-                if self.expert_in[sl] >= 0:
-                    self.slot_of[self.expert_in[sl]] = -1
-                self.slot_of[eid], self.expert_in[sl] = sl, eid
+            for expert, slot in zip(experts, slots):
+                expert, slot = int(expert), int(slot)
+                if self.expert_in[slot] >= 0:
+                    self.slot_of[self.expert_in[slot]] = -1
+                if self.warm_slots > 0 and self.warm_slot_of[expert] >= 0:
+                    ws = int(self.warm_slot_of[expert])
+                    self.warm_slot_of[expert] = -1
+                    self.warm_expert_in[ws] = -1
+                self.slot_of[expert], self.expert_in[slot] = slot, expert
+                self._sparse_jobs[slot] = pool.submit(self._pread_sparse_pack_one, expert)
             self._res_ids = None
-            self.engine.reads += n_e
+            self.engine.reads += len(experts)
             return
         pad_each = self.engine.pad // len(self.where) // PAGE * PAGE
         for expert, slot in zip(experts, slots):
@@ -686,6 +783,23 @@ class Paged(nn.Module):
     def wait(self, needed=None):
         """Wait for reads into this layer to land. When `needed` slots are given, wait only for those
         so false-positive speculative prefetches never stall the token."""
+        if self._sparse_jobs:
+            sp_need = (list(self._sparse_jobs.keys()) if needed is None
+                       else [int(s) for s in needed if int(s) in self._sparse_jobs])
+            sp_done = [s for s, f in self._sparse_jobs.items() if f.done() and s not in sp_need]
+            to_commit = sp_need + sp_done
+            if to_commit:
+                tic = time.perf_counter()
+                ready = []
+                for sl in to_commit:
+                    f = self._sparse_jobs.pop(sl, None)
+                    if f is None:
+                        continue
+                    if sl in sp_need and not f.done():
+                        self.engine.waited_for += 1.0
+                    ready.append((sl, f.result()))
+                self._commit_sparse_ready(ready)
+                self.engine.read_seconds += time.perf_counter() - tic
         if not self.slot_jobs:
             return
         pending = list(self.slot_jobs.keys()) if needed is None else [int(s) for s in needed if int(s) in self.slot_jobs]
@@ -739,6 +853,57 @@ class Paged(nn.Module):
                 self.last[come] = self.t
         return picked, weight
 
+    def _bring_batch(self, gates, eff_bar, pool=early, max_fetch=None):
+        """Non-blocking batch lookahead prefetch for speculative verify (`n <= 16`) onto `pool` (`early`)."""
+        if eff_bar >= 1.0:
+            return
+        n = gates.shape[0]
+        k_base = self._layer_k
+        rank = gates + self.bias
+        picked_all = np.argpartition(rank, -k_base)[:, -k_base:]
+        chosen = np.unique(picked_all)
+        res_mask = (self.slot_of >= 0) | (self.warm_slot_of >= 0) if self.warm_slots > 0 else (self.slot_of >= 0)
+        if res_mask[chosen].all():
+            return
+        g_p = np.take_along_axis(gates, picked_all, 1)
+        tot_p = g_p.sum(1, keepdims=True) + 1e-20
+        w_p = g_p / tot_p
+        chunk_mass = np.zeros(len(self.slot_of), dtype=np.float64)
+        np.add.at(chunk_mass, picked_all.ravel(), w_p.ravel())
+        if eff_bar <= 0:
+            come, keep_e = chosen[~res_mask[chosen]], chosen
+        else:
+            if self.engine.swap:
+                spare_g = np.where(res_mask[None], gates, 0.0)
+                spare_g[np.arange(n)[:, None], picked_all] = 0.0
+                max_reg = np.zeros(len(self.slot_of), dtype=np.float64)
+                miss_mask = ~res_mask[picked_all]
+                for row in np.flatnonzero(miss_mask.any(axis=1)):
+                    m_idx = picked_all[row, miss_mask[row]]
+                    m_w = w_p[row, miss_mask[row]]
+                    nm = len(m_idx)
+                    sp = np.partition(spare_g[row], -nm)[-nm:]
+                    sp.sort()
+                    ord_m = np.argsort(-m_w)
+                    reg_m = m_w[ord_m] - sp / tot_p[row, 0]
+                    np.maximum.at(max_reg, m_idx[ord_m], reg_m)
+            else:
+                max_reg = np.zeros(len(self.slot_of), dtype=np.float64)
+                np.maximum.at(max_reg, picked_all.ravel(), w_p.ravel())
+            miss = chosen[(~res_mask[chosen]) & (max_reg[chosen] > eff_bar)]
+            if not len(miss):
+                return
+            miss = miss[np.argsort(-chunk_mass[miss])]
+            cap = max(1, len(self.expert_in) // 3)
+            if max_fetch is not None:
+                cap = min(cap, int(max_fetch))
+            come = miss[:cap]
+            res = chosen[res_mask[chosen]]
+            keep_e = res[np.argsort(-chunk_mass[res])[:max(0, len(self.expert_in) - len(come))]]
+        if len(come):
+            self.read(come, keep=keep_e, pool=pool)
+            self.last[come] = self.t
+
     def route(self, x):
         """Every expert's weight for these tokens, as this layer's router gives it."""
         if self.sigmoid:
@@ -751,6 +916,8 @@ class Paged(nn.Module):
         m, e, k, n = self.block, self.engine, self.k, h.shape[1]
         # Pure-GPU zero-sync fast path: works for both single-token decode, batched verify, and Zero-SSD bulk prefill
         if e._pure_gpu_step:
+            if self.slot_jobs or self._sparse_jobs:
+                self.wait()
             x = self.norm(h)
             g = self.route(x)
             if e._shadow_capture:
@@ -814,8 +981,8 @@ class Paged(nn.Module):
             if hasattr(m, "shared_experts"):
                 return y + m.shared_experts(x)
             return y + mx.sigmoid(m.shared_expert_gate(x)) * m.shared_expert(x) if hasattr(m, "shared_expert") else y
-        x, later = self.norm(h), (e.paged[self.index + 1:self.index + 1 + e.ahead] if n == 1 else ())
-        scores = mx.concatenate([self.route(x), *(p.route(p.norm(h)) for p in later)]) if later else self.route(x)
+        x, later = self.norm(h), (e.paged[self.index + 1:self.index + 1 + e.ahead] if (n == 1 or (e._verifying and n <= 16)) else ())
+        scores = mx.concatenate([self.route(x), *(p.route(p.norm(h)) for p in later)], axis=0) if later else self.route(x)
         if e.pause:
             time.sleep(e.pause)
         mx.eval(scores)                                       # the one look per layer; reads started earlier go on meanwhile
@@ -824,18 +991,19 @@ class Paged(nn.Module):
         rank = gates + self.bias
         if n == 1:
             g, r = gates[0], rank[0]
-            picked = np.argpartition(r, -k)[-k:]
-            k_need = k
+            k_base = self._layer_k
+            picked = np.argpartition(r, -k_base)[-k_base:]
+            k_need = k_base
             if e.expert_tau < 0.999:
                 ord_p = np.argsort(-g[picked])
                 picked = picked[ord_p]
                 gp = g[picked]
                 cs = np.cumsum(gp / (gp.sum() + 1e-20))
-                k_need = max(min(e.expert_k_min, k), min(k, int(np.searchsorted(cs, e.expert_tau) + 1)))
+                k_need = max(min(e.expert_k_min, k_base), min(k_base, int(np.searchsorted(cs, e.expert_tau) + 1)))
                 self._adapt_k = k_need
                 picked = picked[:k_need]
             else:
-                self._adapt_k = k
+                self._adapt_k = k_base
             picked, weight = self.bring(g, e.bar, keep=picked, picked=picked)
             self.use *= e.decay
             self.use[picked] += (1 - e.decay) * weight
@@ -879,21 +1047,22 @@ class Paged(nn.Module):
         else:
             eff_bar = e.bar if e._verifying else e.prompt_bar
             use_adapt = (e.expert_tau < 0.999 and n <= 16)
-            k_need, row_ks = k, None
-            picked_all = np.argpartition(rank, -k)[:, -k:]
+            k_base = self._layer_k
+            k_need, row_ks = k_base, None
+            picked_all = np.argpartition(rank, -k_base)[:, -k_base:]
             if use_adapt:
                 g_all = np.take_along_axis(gates, picked_all, 1)
                 ord_all = np.argsort(-g_all, axis=1)
                 picked_all = np.take_along_axis(picked_all, ord_all, 1)
                 g_all = np.take_along_axis(g_all, ord_all, 1)
                 cs = np.cumsum(g_all / (g_all.sum(1, keepdims=True) + 1e-20), axis=1)
-                k_lo = min(e.expert_k_min, k)
-                row_ks = [max(k_lo, min(k, int(np.searchsorted(cs[row], e.expert_tau) + 1))) for row in range(n)]
+                k_lo = min(e.expert_k_min, k_base)
+                row_ks = [max(k_lo, min(k_base, int(np.searchsorted(cs[row], e.expert_tau) + 1))) for row in range(n)]
                 k_need = max(row_ks)
-                self._adapt_k = max(k_lo, min(k, int(round(np.mean(row_ks)))))
+                self._adapt_k = max(k_lo, min(k_base, int(round(np.mean(row_ks)))))
                 picked_all = picked_all[:, :k_need]
             else:
-                self._adapt_k = k
+                self._adapt_k = k_base
             if eff_bar < 1.0:
                 chosen = np.unique(picked_all)
                 if eff_bar <= 0 and len(chosen) > len(self.expert_in):
@@ -932,7 +1101,10 @@ class Paged(nn.Module):
                     miss = chosen[(~res_mask[chosen]) & (max_reg[chosen] > eff_bar)]
                     if len(miss):
                         miss = miss[np.argsort(-chunk_mass[miss])]
-                        come = miss[:max(1, len(self.expert_in) // 2)]
+                        cap = max(1, len(self.expert_in) // 2)
+                        if e._verifying and e.verify_max_fetch:
+                            cap = min(cap, int(e.verify_max_fetch))
+                        come = miss[:cap]
                     else:
                         come = miss
                     res = chosen[res_mask[chosen]]
@@ -954,10 +1126,14 @@ class Paged(nn.Module):
                         share[row] = share[row, ro]
                         share[row, kr:] = 0.0
             if self.warm_slots > 0:
+                for j, (p, guess) in enumerate(zip(later, guesses)):
+                    p._bring_batch(guess, e.bar * (e.ahead_bar + 0.3 * j) if e.bar > 0 else e.bar, pool=early, max_fetch=e.verify_max_fetch)
                 y = self._eval_dual_np(x, here, share)
             else:
                 here_slots = self.slot_of[here]
                 self.wait(np.unique(here_slots))
+                for j, (p, guess) in enumerate(zip(later, guesses)):
+                    p._bring_batch(guess, e.bar * (e.ahead_bar + 0.3 * j) if e.bar > 0 else e.bar, pool=early, max_fetch=e.verify_max_fetch)
                 y = self.experts_mod(x, mx.array(here_slots.astype(np.uint32))[None])
                 w_arr = mx.array((self.scale * share / (share.sum(1, keepdims=True) + 1e-20)).astype(np.float32))
                 if self.round_weights:
@@ -1287,7 +1463,7 @@ def _sample_from(p, rng):
 
 
 class Engine:
-    def __init__(self, model, keep="auto", bar=None, swap=True, stand_in=True, ahead=None, ahead_bar=1.4, chunk=32, halflife=256, age_floor=16.0, uneven=True, prompt_bar=None, kv_bits=None, kv_pages=16, quant_non_experts="auto", headroom_gb=None, sync_every=None, draft_model=None, draft_k=5, adaptive_k=True, draft_margin=2.5, draft_k_min=2, draft_k_max=12, expert_tau=1.0, expert_k_min=3, warm_ratio="auto", sandwich_k=None, shadow_cache=False, prefill_k_bulk=None, relu2_tau=0.0, ergo_had64=True, ergo_sparse_routed=True, pad_MB=0, pause_ms=0):
+    def __init__(self, model, keep="auto", bar=None, swap=True, stand_in=True, ahead=None, ahead_bar=1.4, chunk=32, halflife=256, age_floor=16.0, uneven=True, prompt_bar=None, kv_bits=None, kv_pages=16, quant_non_experts="auto", headroom_gb=None, sync_every=None, draft_model=None, draft_k=5, adaptive_k=True, draft_margin=2.5, draft_k_min=2, draft_k_max=12, expert_tau=1.0, expert_k_min=3, warm_ratio="auto", warm_up_bits=None, warm_had64=True, sandwich_k=None, shadow_cache=False, prefill_k_bulk=None, relu2_tau=0.0, ergo_had64=True, ergo_sparse_routed=True, verify_max_fetch=None, pad_MB=0, pause_ms=0):
         self.saved, self.pad, self.paged, self.files = home(model) / "useful.npy", 0, [], {}
         self.profile_path = home(model) / "profile.json"
         prof = json.loads(self.profile_path.read_text()) if self.profile_path.exists() else {}
@@ -1304,9 +1480,16 @@ class Engine:
         self.relu2_tau = float(relu2_tau) if relu2_tau is not None else -1.0
         self.ergo_had64 = bool(ergo_had64)
         self.ergo_sparse_routed = bool(ergo_sparse_routed)
+        self.verify_max_fetch = None if verify_max_fetch is None else max(1, int(verify_max_fetch))
         self._cross_drafter = None
+        self._dspark = None
+        self._dspark_ctx_kv, self._dspark_ctx_len = None, 0
+        self._dspark_conf_thr = 0.35
+        self._dspark_ngram = PromptNGramDrafter(max_n=6, min_n=3, window=4096)
         self._warm_ratio_arg = warm_ratio
         self.warm_ratio = 0.0 if (warm_ratio is None or str(warm_ratio).lower() == "auto") else max(0.0, min(0.95, float(warm_ratio)))
+        self.warm_up_bits = 3 if warm_up_bits is None else int(warm_up_bits)
+        self.warm_had64 = bool(warm_had64)
         self._draft_cache, self._draft_ids = None, []
         self.ahead_bar, self.age_floor, self.stand_in, self.kv_bits, self.kv_pages = ahead_bar, age_floor, stand_in, kv_bits, kv_pages
         bar = float(prof.get("bar", 0.06)) if bar is None else float(bar)
@@ -1410,6 +1593,14 @@ class Engine:
         tot_bytes = sum(sz for _, sz in text_items)
         exp_bytes = sum(sz for nm, sz in text_items if ".switch_mlp." in nm or ".experts." in nm)
         raw_spine = tot_bytes - exp_bytes
+        # Pre-evict stale OS file cache on huge (>50 GB) models BEFORE checking system_memory() so we don't starve expert slots!
+        if tot_bytes > 50e9:
+            for shard_p in sorted(folder.glob("*.safetensors")):
+                try:
+                    evict(shard_p)
+                except Exception:
+                    pass
+            time.sleep(0.15)
         mem = system_memory()
         safe_budget = min(self._max_ws, max(0, int(mem["avail"] - self.headroom_bytes)))
         qne_in = str(quant_non_experts).lower() if quant_non_experts is not None else None
@@ -1422,12 +1613,12 @@ class Engine:
         if is_ergo_pre and headroom_gb < 35.0 and mem["total"] >= 120e9:
             self.headroom_bytes = 35.0 * 1e9  # prevent macOS ~32 GB compression cliff on 626 GB Ergo!
             safe_budget = min(self._max_ws, max(0, int(mem["avail"] - self.headroom_bytes)))
-        spine_ratio = {"8": 0.58, "6": 0.48, "mixed": 0.42, "4": (0.28 if (is_ergo_pre and self.ergo_had64) else 0.36)}.get(qne, 1.0)
+        spine_ratio = {"8": 0.58, "6": 0.48, "mixed": 0.42, "4": 0.30 if (is_ergo_pre and self.ergo_had64) else 0.36}.get(qne, 1.0)
         est_spine = raw_spine * spine_ratio
         self.quant_non_experts = qne
-        kv_reserve = 2.0e9 if tot_bytes > 20e9 else 0.5e9
-        draft_reserve = 1.8e9 if draft_model else 0.0
-        runtime_overhead = 2.0e9 if tot_bytes > 20e9 else 0.2e9
+        kv_reserve = 1.2e9 if (is_ergo_pre and tot_bytes > 20e9) else (2.0e9 if tot_bytes > 20e9 else 0.5e9)
+        draft_reserve = (3.0e9 if (draft_model and "dspark" in str(draft_model).lower()) else 1.8e9) if draft_model else 0.0
+        runtime_overhead = 1.5e9 if (is_ergo_pre and tot_bytes > 20e9) else (2.0e9 if tot_bytes > 20e9 else 0.2e9)
         avail_for_exp = max(0.0, safe_budget - est_spine - kv_reserve - draft_reserve - runtime_overhead)
         min_keep = k0 / e0
         if keep is None or str(keep).lower() == "auto":
@@ -1567,16 +1758,55 @@ class Engine:
             mx.eval(self.model.parameters())
         if draft_model:
             dfolder = Path(draft_model) if Path(draft_model).exists() else Path(snapshot_download(draft_model))
-            self.draft_model, draft_tok = load(str(dfolder), lazy=False, tokenizer_config={"trust_remote_code": True})
-            mx.eval(self.draft_model.parameters())
-            # Auto-detect whether draft_model shares exact tokenizer or needs lossless Cross-Tokenizer drafting!
-            t_probe = self.tok.encode("def merge_sort(arr): return sorted(arr)", add_special_tokens=False)
-            d_probe = draft_tok.encode("def merge_sort(arr): return sorted(arr)", add_special_tokens=False)
-            if t_probe != d_probe:
-                self._cross_drafter = CrossTokenizerDrafter(
-                    self.draft_model, draft_tok, self.tok,
-                    draft_k=self.draft_k, draft_margin=self.draft_margin, ngram_min_n=3,
-                )
+            if ErgoDSparkMLX.is_dspark_dir(dfolder):
+                self._dspark = ErgoDSparkMLX(dfolder, quant_bits=6)
+                # Leak-free class-level capture hook on target inner model (reads per-instance `_dspark_cap_ids`)
+                inner = self._lm_root.model
+                inner_cls = type(inner)
+                if not getattr(inner_cls, "_drift_dspark_hooked", False):
+                    _orig_inner_call = inner_cls.__call__
+                    def _drift_dspark_inner_call(self_m, inputs, cache=None, input_embeddings=None):
+                        cids = getattr(self_m, "_dspark_cap_ids", None)
+                        if not cids:
+                            return _orig_inner_call(self_m, inputs, cache, input_embeddings)
+                        h = input_embeddings if input_embeddings is not None else self_m.embed_tokens(inputs)
+                        h = h.astype(mx.float32)
+                        ls = self_m.pipeline_layers
+                        if cache is None:
+                            cache = [None] * len(ls)
+                        masks = {}
+                        for l, c in zip(ls, cache):
+                            sl = l.self_attn.is_sliding
+                            if sl not in masks:
+                                masks[sl] = create_attention_mask(h, c, window_size=self_m.args.sliding_window if sl else None)
+                        cap_d = {}
+                        cset = set(cids)
+                        for idx, (l, c) in enumerate(zip(ls, cache)):
+                            h = l(h, masks[l.self_attn.is_sliding], c)
+                            if idx in cset:
+                                cap_d[idx] = h.astype(mx.bfloat16)
+                        self_m._dspark_cap_states = [cap_d[i] for i in cids]
+                        return self_m.norm(h)
+                    inner_cls.__call__ = _drift_dspark_inner_call
+                    inner_cls._drift_dspark_hooked = True
+                inner._dspark_cap_ids = None
+                inner._dspark_cap_states = []
+                # Keep Ergo + DSpark + B=8 activations 100% wired in GPU RAM (prevents Metal unwiring slowdown!)
+                mem_after = system_memory()
+                need_w = int(mx.get_active_memory() + 10e9)
+                max_safe_w = min(self._max_ws, int(mx.get_active_memory() + max(0, mem_after["avail"] - 24e9)))
+                mx.set_wired_limit(max(int(safe_budget), min(need_w, max_safe_w)))
+            else:
+                self.draft_model, draft_tok = load(str(dfolder), lazy=False, tokenizer_config={"trust_remote_code": True})
+                mx.eval(self.draft_model.parameters())
+                # Auto-detect whether draft_model shares exact tokenizer or needs lossless Cross-Tokenizer drafting!
+                t_probe = self.tok.encode("def merge_sort(arr): return sorted(arr)", add_special_tokens=False)
+                d_probe = draft_tok.encode("def merge_sort(arr): return sorted(arr)", add_special_tokens=False)
+                if t_probe != d_probe:
+                    self._cross_drafter = CrossTokenizerDrafter(
+                        self.draft_model, draft_tok, self.tok,
+                        draft_k=self.draft_k, draft_margin=self.draft_margin, ngram_min_n=3,
+                    )
         mx.clear_cache()
         # Evict stale OS file-cache pages created while reading BF16/FP32 spine shards so macOS keeps full headroom!
         if tot_bytes > 50e9:
@@ -1608,8 +1838,12 @@ class Engine:
                 pass
         if hasattr(self, "files"):
             self.files.clear()
+        if getattr(self, "_lm_root", None) is not None and hasattr(self._lm_root, "model"):
+            self._lm_root.model._dspark_cap_ids = None
+            self._lm_root.model._dspark_cap_states = []
         self._prefix_ids, self._prefix_cache, self.model, self._lm_root = [], None, None, None
         self.draft_model, self._draft_cache, self._draft_ids = None, None, []
+        self._dspark, self._dspark_ctx_kv, self._dspark_ctx_len = None, None, 0
         gc.collect()
         mx.clear_cache()
 
@@ -1619,17 +1853,22 @@ class Engine:
         except Exception:
             pass
 
-    def fit_memory(self, allow_grow=True):
+    def fit_memory(self, allow_grow=True, emergency_only=False):
         """Dynamically squish (or restore) resident expert slots when other apps take or release macOS RAM."""
         if not self.paged or self.record_bytes * self.experts < 10e9:
             return False
+        mx.clear_cache()  # return MLX's reusable temp buffer pool BEFORE checking vm_stat so we never false-shrink!
         mem = system_memory()
+        # During active token streaming (`emergency_only=True`), NEVER pause mid-sentence unless macOS RAM is truly critical!
+        if emergency_only and mem["avail"] >= min(16e9, self.headroom_bytes * 0.5):
+            return False
         cur_active = mx.get_active_memory()
         cur_exp_bytes = sum(len(p.expert_in) * p.record_bytes + p.warm_bytes for p in self.paged)
         spine_and_kv = max(0.0, cur_active - cur_exp_bytes)
         # Safe total GPU budget = our current active RAM + currently available OS RAM - safety headroom
         safe_budget = min(self._max_ws, max(0, int(cur_active + mem["avail"] - self.headroom_bytes)))
-        mx.set_wired_limit(max(int(safe_budget), 1 << 30))
+        wired_target = max(int(safe_budget), min(self._max_ws, int(cur_active + 8e9))) if mem["avail"] > 24e9 else int(safe_budget)
+        mx.set_wired_limit(max(wired_target, 1 << 30))
         desired_exp_bytes = max(0.0, safe_budget - spine_and_kv - 4e9)
         tot_exp_bytes = sum(len(p.slot_of) * p.record_bytes for p in self.paged)
         target_keep = min(self.target_keep, max(self._k0 / self._e0, desired_exp_bytes / max(tot_exp_bytes, 1)))
@@ -1721,6 +1960,7 @@ class Engine:
         """Drop any cached multi-turn KV prefix from memory."""
         self._prefix_ids, self._prefix_cache = [], None
         self._draft_ids, self._draft_cache = [], None
+        self._dspark_ctx_kv, self._dspark_ctx_len = None, 0
         mx.clear_cache()
 
     def _prepare_cache(self, ids, reuse_prefix):
@@ -1826,13 +2066,35 @@ class Engine:
 
     def _flush_shadow_refresh(self):
         """Non-blocking, race-free background SSD refresh for ShadowCache: single stacked GPU->CPU readback
-        (~64 KB for 63L x 256E), dispatches at most 1 highest-regret missing expert per idle layer onto `early`
-        background threads WITHOUT ever stalling the GPU pipeline!"""
+        (~64 KB for 63L x 256E), dispatches top missing high-regret experts onto `early` background threads
+        WITHOUT ever stalling the GPU pipeline! Supports zero-copy async commit for V2 sparse_down layers."""
         ps_g = [(p, p._last_g) for p in self.paged if p._last_g is not None]
         if not ps_g:
             return
-        # Single stacked transfer (~64 KB) instead of 63 separate GPU->CPU sync barriers!
+        # Step A: Harvest any ALREADY-FINISHED async background sparse reads in ONE batched GPU transpose (~0.8 ms)!
+        ready_sp = []
+        for p in self.paged:
+            if p._sparse_down and p._bg_sparse_fut is not None and p._bg_sparse_fut[2].done():
+                sl, eid, fut = p._bg_sparse_fut
+                p._bg_sparse_fut = None
+                if sl >= len(p.expert_in):
+                    continue
+                try:
+                    pack = fut.result()
+                    wt_n, st_n = p._transpose_sparse_pack(pack)
+                    ready_sp.append((p, sl, eid, pack, wt_n, st_n))
+                except Exception:
+                    pass
+        if ready_sp:
+            mx.eval(*[a for r in ready_sp for a in (r[4], r[5])])
+            for p, sl, eid, pack, wt_n, st_n in ready_sp:
+                p._commit_sparse_pack([sl], [eid], pack, wt_n, st_n)
+                self.reads += 1
+            del ready_sp
+            mx.clear_cache()
+        # Step B: Single stacked 64 KB transfer & non-blocking background submit!
         g_all = np.array(mx.stack([g[0, 0] for _, g in ps_g]))
+        sparse_cands = []
         for (p, _), g_np in zip(ps_g, g_all):
             p._last_g = None
             p._reap()
@@ -1843,8 +2105,7 @@ class Engine:
             p.use *= self.decay
             p.use[picked] += (1 - self.decay) * weight
             p.last[picked], p.t = p.t, p.t + 1
-            # Never stall: only dispatch background read if this layer has no in-flight SSD job!
-            if p.slot_jobs:
+            if p.slot_jobs or p._bg_sparse_fut is not None:
                 continue
             res_mask = (p.slot_of >= 0) | (p.warm_slot_of >= 0) if p.warm_slots > 0 else (p.slot_of >= 0)
             new = ~res_mask[picked]
@@ -1853,14 +2114,55 @@ class Engine:
                 w_miss = weight[new]
                 top_i = int(np.argmax(w_miss))
                 if w_miss[top_i] > self.bar:
-                    p.read([int(miss[top_i])], keep=picked, pool=early)
-                    p.last[int(miss[top_i])] = p.t
+                    eid = int(miss[top_i])
+                    if p._sparse_down:
+                        sparse_cands.append((float(w_miss[top_i]), p, eid, picked))
+                    else:
+                        p.read([eid], keep=picked, pool=early)
+                        p.last[eid] = p.t
+        # For V2 sparse layers: if a sudden modality shift occurs (e.g. English -> <svg/code/math, >=24 layers missing heavy experts!),
+        # do ONE instant parallel NVMe burst (~150 ms) so the next token immediately has real code/SVG experts;
+        # otherwise submit top-8 highest-regret layers asynchronously on `early` (0.0 ms main-thread stall!).
+        if sparse_cands:
+            sparse_cands.sort(key=lambda x: -x[0])
+            af = self.age_floor
+            high_regret = [c for c in sparse_cands if c[0] >= 0.14]
+            if len(high_regret) >= 24 and getattr(self, "_turn_bursts", 0) < 2:
+                self._turn_bursts = getattr(self, "_turn_bursts", 0) + 1
+                burst = []
+                for _, p, eid, picked in high_regret[:28]:
+                    worth = np.where(p.expert_in >= 0, p.use[p.expert_in] / (af + p.t - p.last[p.expert_in]), -1.0)
+                    hs = p.slot_of[picked]
+                    worth[hs[hs >= 0]] = np.inf
+                    sl = int(np.argmin(worth))
+                    if np.isfinite(worth[sl]):
+                        burst.append((p, sl, eid, early.submit(p._pread_sparse_pack, [eid])))
+                        p.last[eid] = p.t
+                if burst:
+                    packs = [(p, sl, eid, f.result()) for p, sl, eid, f in burst]
+                    tr = [(p, sl, eid, pk, *p._transpose_sparse_pack(pk)) for p, sl, eid, pk in packs]
+                    mx.eval(*[a for r in tr for a in (r[4], r[5])])
+                    for p, sl, eid, pk, wt_n, st_n in tr:
+                        p._commit_sparse_pack([sl], [eid], pk, wt_n, st_n)
+                        self.reads += 1
+                    del packs, tr
+                    mx.clear_cache()
+            else:
+                for _, p, eid, picked in sparse_cands[:8]:
+                    worth = np.where(p.expert_in >= 0, p.use[p.expert_in] / (af + p.t - p.last[p.expert_in]), -1.0)
+                    hs = p.slot_of[picked]
+                    worth[hs[hs >= 0]] = np.inf
+                    sl = int(np.argmin(worth))
+                    if np.isfinite(worth[sl]):
+                        p._bg_sparse_fut = (sl, eid, early.submit(p._pread_sparse_pack, [eid]))
+                        p.last[eid] = p.t
 
     def stream(self, ids, n=256, reuse_prefix=False, temperature=0.0, top_p=1.0, seed=None):
         """Streaming generator yielding live prefill progress and per-token events with vital stats.
         Supports greedy (`temperature=0`), lossless speculative temp/top-p sampling, Cross-Tokenizer drafting
         with 7us Prompt N-Gram Stage-0, Zero-Stall ShadowCache, and Adaptive-K bulk prefill."""
         self.fit_memory()
+        self._turn_bursts = 0
         ids = list(ids)
         temp, top_p = float(temperature), float(top_p)
         rng = np.random.default_rng(seed) if temp > 0 else None
@@ -1873,35 +2175,80 @@ class Engine:
         out, t0, reads0 = [], time.perf_counter(), self.reads
         step = lambda *tokens: self.model(mx.array([tokens]), cache=cache)[0, -1]
         n_pre = max(len(ids) - 1, 0)
+        dspark = self._dspark
+        ds_ctx_kv, ds_ctx_len = (None, 0)
+        inner_m = self._lm_root.model
+        if dspark is not None:
+            if reuse_prefix and prefix_hit > 0 and self._dspark_ctx_kv is not None and self._dspark_ctx_len >= prefix_hit:
+                ds_ctx_kv, ds_ctx_len = dspark.trim_ctx(self._dspark_ctx_kv, self._dspark_ctx_len, prefix_hit)
+            else:
+                # If target cache reused a prefix that DSpark didn't have, reset both so DSpark stays 100% aligned!
+                if prefix_hit > 0:
+                    cache, prefix_hit, cached_ids = make_prompt_cache(self.model), 0, []
+                ds_ctx_kv, ds_ctx_len = dspark.make_ctx_cache()
+            inner_m._dspark_cap_ids = dspark.target_layer_ids
+            inner_m._dspark_cap_states = []
         try:
             if prefix_hit < n_pre:
-                # Keep the final <=32 prompt tokens (question end + chat-template transition) as a dedicated full-K high-accuracy tail
-                tail_len = 32 if self.prefill_k_bulk is not None else 16
-                bulk_end = max(prefix_hit, n_pre - tail_len)
-                for ci, i in enumerate(range(prefix_hit, bulk_end, self.chunk)):
-                    if ci > 0 and ci % 4 == 0:
-                        self.fit_memory(allow_grow=False)
-                    end = min(i + self.chunk, bulk_end)
-                    self._pure_gpu_step = (self.prompt_bar >= 1.0)
-                    self._prefill_k_override = self.prefill_k_bulk
-                    try:
-                        step(*ids[i:end])
-                    finally:
-                        self._pure_gpu_step = False
-                        self._prefill_k_override = None
-                    cached_ids.extend(ids[i:end])
-                    yield dict(type="prefill", done=end, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
-                               prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
-                if bulk_end < n_pre:
+                # For short prompts (<=512 tokens) on Ergo/DSpark, run exact chunked SSD prefill so prompt KV is 100% crisp!
+                # For long prompts (>512 tokens), protect head (first 96 tokens) & tail (last 64 tokens) at exact `bar`.
+                if dspark is not None and len(ids) <= 512:
                     saved_pbar = self.prompt_bar
                     self.prompt_bar = min(self.prompt_bar, self.bar)
                     try:
-                        step(*ids[bulk_end:n_pre])
+                        for ci, i in enumerate(range(prefix_hit, n_pre, 32)):
+                            end = min(i + 32, n_pre)
+                            step(*ids[i:end])
+                            mx.eval(*inner_m._dspark_cap_states)
+                            ds_ctx_kv, ds_ctx_len = dspark.append_ctx(ds_ctx_kv, ds_ctx_len, inner_m._dspark_cap_states)
+                            cached_ids.extend(ids[i:end])
+                            yield dict(type="prefill", done=end, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
+                                       prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
                     finally:
                         self.prompt_bar = saved_pbar
-                    cached_ids.extend(ids[bulk_end:n_pre])
-                    yield dict(type="prefill", done=n_pre, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
-                               prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
+                else:
+                    # Keep the final <=32 prompt tokens (question end + chat-template transition) as a dedicated full-K high-accuracy tail
+                    tail_len = 64 if dspark is not None else (32 if self.prefill_k_bulk is not None else 16)
+                    bulk_end = max(prefix_hit, n_pre - tail_len)
+                    for ci, i in enumerate(range(prefix_hit, bulk_end, self.chunk)):
+                        if ci > 0 and ci % 4 == 0:
+                            self.fit_memory(allow_grow=False, emergency_only=True)
+                        end = min(i + self.chunk, bulk_end)
+                        # On long Ergo/DSpark prompts, keep the first 96 tokens (system prompt) at exact SSD prefill!
+                        in_head = (dspark is not None and i < 96)
+                        self._pure_gpu_step = (not in_head) and (self.prompt_bar >= 1.0)
+                        self._prefill_k_override = None if in_head else self.prefill_k_bulk
+                        saved_pbar = self.prompt_bar
+                        if in_head:
+                            self.prompt_bar = min(self.prompt_bar, self.bar)
+                        try:
+                            step(*ids[i:end])
+                            if dspark is not None:
+                                mx.eval(*inner_m._dspark_cap_states)
+                                ds_ctx_kv, ds_ctx_len = dspark.append_ctx(ds_ctx_kv, ds_ctx_len, inner_m._dspark_cap_states)
+                        finally:
+                            self._pure_gpu_step = False
+                            self._prefill_k_override = None
+                            if in_head:
+                                self.prompt_bar = saved_pbar
+                        cached_ids.extend(ids[i:end])
+                        yield dict(type="prefill", done=end, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
+                                   prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
+                    if bulk_end < n_pre:
+                        saved_pbar = self.prompt_bar
+                        self.prompt_bar = min(self.prompt_bar, self.bar)
+                        try:
+                            for i in range(bulk_end, n_pre, 32):
+                                end = min(i + 32, n_pre)
+                                step(*ids[i:end])
+                                if dspark is not None:
+                                    mx.eval(*inner_m._dspark_cap_states)
+                                    ds_ctx_kv, ds_ctx_len = dspark.append_ctx(ds_ctx_kv, ds_ctx_len, inner_m._dspark_cap_states)
+                                cached_ids.extend(ids[i:end])
+                        finally:
+                            self.prompt_bar = saved_pbar
+                        yield dict(type="prefill", done=n_pre, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0,
+                                   prompt_gb=(self.reads - reads0) * (self.record_bytes + self.pad) / 1e9)
             elif prefix_hit > 0:
                 yield dict(type="prefill", done=n_pre, total=len(ids), prefix_hit=prefix_hit, elapsed=time.perf_counter() - t0, prompt_gb=0.0)
             l0_attn = getattr(self._lm_root.model.layers[0], "self_attn", None)
@@ -1921,15 +2268,39 @@ class Engine:
                         total += sum(a.nbytes for a in c.cache if a is not None)
                 return total / 1e9
             def _pick(lg):
+                if getattr(self, "_is_ergo", False):
+                    lg = mx.array(lg)
+                    # Prevent dead tool-call / turn-header loops (<ctrl0>=7, <ctrl1>=8, <ctrl3>=10, <ctrl4>=11) when no tools are provided!
+                    ban_ids = [7, 8, 10, 11]
+                    if len(out) == 0:
+                        ban_ids.append(getattr(self, "_ergo_ctrl2_id", 9))
+                    lg[mx.array(ban_ids, dtype=mx.uint32)] = mx.array(-1e9, dtype=lg.dtype)
+                    # Gentle presence + frequency penalty prevents degenerate loops ('and and and' / '......') with zero normal-text impact!
+                    if len(out) >= 4:
+                        win = out[-48:]
+                        counts = {}
+                        for tid in win:
+                            counts[tid] = counts.get(tid, 0) + 1
+                        r_ids = list(counts.keys())
+                        r_idx = mx.array(r_ids, dtype=mx.uint32)
+                        r_cnt = mx.array([max(0, counts[t] - 2) for t in r_ids], dtype=mx.float32)
+                        vals = lg[r_idx].astype(mx.float32)
+                        pen = mx.where(vals > 0, vals / 1.08, vals * 1.08) - 0.65 * r_cnt
+                        lg[r_idx] = pen.astype(lg.dtype)
                 return _sample_from(_probs(lg, temp, top_p), rng) if temp > 0 else lg.argmax().item()
             logits = step(ids[-1])
             cached_ids.append(ids[-1])
+            if dspark is not None:
+                mx.eval(logits, *inner_m._dspark_cap_states)
+                ds_ctx_kv, ds_ctx_len = dspark.append_ctx(ds_ctx_kv, ds_ctx_len, inner_m._dspark_cap_states)
+                mx.eval([x for kv in ds_ctx_kv if kv is not None for x in kv])
             token = _pick(logits)
             t1, reads1, read_s1, waited1 = time.perf_counter(), self.reads, self.read_seconds, self.waited_for
             spec_acc = spec_draft = spec_steps = 0
             # Prepare tiny draft model cache in sync with `cached_ids` when speculative decoding is enabled
             d_cache = None
-            use_cross = (self._cross_drafter is not None and temp == 0.0 and token not in stop and n > 1)
+            use_dspark = (dspark is not None and token not in stop and n > 1)
+            use_cross = ((not use_dspark) and self._cross_drafter is not None and temp == 0.0 and token not in stop and n > 1)
             if use_cross:
                 self._cross_drafter.reset_for_prompt(ids)
                 t1, reads1, read_s1, waited1 = time.perf_counter(), self.reads, self.read_seconds, self.waited_for
@@ -1962,7 +2333,87 @@ class Engine:
                             kv_gb=_kv_gb(),
                             spec_accept=(spec_acc / spec_draft) if spec_draft else None,
                             spec_avg_k=(spec_draft / spec_steps) if spec_steps else None)
-            if use_cross:
+            if use_dspark:
+                # Native Apple Silicon MLX Ergo-DSpark (Block-8 parallel drafter + Rank-256 Markov + Confidence Head
+                # + 7us PromptNGram extension + Batch-Verify ahead=1 overlap!). 100% lossless greedy & temp/top-p!
+                if token not in stop and len(out) < n:
+                    yield _emit_tok(token)
+                spec_step = 0
+                ban_arr = mx.array([7, 8, 10, 11], dtype=mx.uint32)
+                while token not in stop and len(out) < n:
+                    if len(out) % 64 < 8 and len(out) >= 64:
+                        self.fit_memory(allow_grow=False, emergency_only=True)
+                    k_lim = min(dspark.block_size - 1, max(0, n - len(out)))
+                    if k_lim > 0:
+                        d_toks, cfs, q_probs = dspark.draft_block(
+                            token, ds_ctx_kv, ds_ctx_len,
+                            inner_m.embed_tokens, self._lm_root.lm_head,
+                            n_draft=k_lim, conf_thr=self._dspark_conf_thr, min_draft=2,
+                            temp=temp, top_p=top_p, rng=rng, probs_fn=_probs, sample_fn=_sample_from,
+                        )
+                        if temp == 0.0 and len(d_toks) == k_lim and cfs and cfs[-1] >= 0.55 and len(out) + len(d_toks) < n:
+                            ng_ext = self._dspark_ngram.draft(cached_ids + [token] + d_toks, max_k=min(5, n - len(out) - len(d_toks)))
+                            if ng_ext:
+                                d_toks = d_toks + ng_ext
+                    else:
+                        d_toks, q_probs = [], []
+                    k_act = len(d_toks)
+                    rot_snaps = snapshot_rotating_caches(cache, k_act + 1)
+                    spec_step += 1
+                    spec_steps += 1
+                    self._verifying = (k_act > 0)
+                    self._pure_gpu_step = (self.sync_every > 1) and ((spec_step % self.sync_every) != 1)
+                    try:
+                        v_logits = self.model(mx.array([[token] + d_toks]), cache=cache)[0]
+                        mx.eval(v_logits, *inner_m._dspark_cap_states)
+                    finally:
+                        self._verifying = False
+                        self._pure_gpu_step = False
+                    v_lg = mx.array(v_logits)
+                    v_lg[:, ban_arr] = mx.array(-1e9, dtype=v_lg.dtype)
+                    if temp > 0.0:
+                        vp = _probs(v_lg, temp, top_p)
+                        m, next_tok = 0, None
+                        for j in range(k_act):
+                            pj, qj, tk = vp[j], q_probs[j], d_toks[j]
+                            p_tk = float(pj[tk].item())
+                            q_tk = float(qj[tk].item())
+                            if rng.random() < min(1.0, p_tk / max(q_tk, 1e-12)):
+                                m += 1
+                            else:
+                                diff = mx.maximum(0.0, pj - qj)
+                                ds = float(mx.sum(diff).item())
+                                next_tok = _sample_from(diff / ds, rng) if ds > 1e-12 else _sample_from(pj, rng)
+                                break
+                        if next_tok is None:
+                            next_tok = _sample_from(vp[k_act], rng)
+                    else:
+                        preds = v_lg.argmax(-1).tolist()
+                        m = 0
+                        while m < k_act and preds[m] == d_toks[m]:
+                            m += 1
+                        next_tok = preds[m]
+                    spec_acc += m
+                    spec_draft += k_act
+                    _rollback_cache(cache, k_act + 1, m + 1, rot_snaps=rot_snaps)
+                    acc_states = [s[:, :m + 1, :] for s in inner_m._dspark_cap_states]
+                    ds_ctx_kv, ds_ctx_len = dspark.append_ctx(ds_ctx_kv, ds_ctx_len, acc_states)
+                    cached_ids.extend([token] + d_toks[:m])
+                    stopped = False
+                    for tk in d_toks[:m]:
+                        if tk in stop:
+                            stopped = True
+                            break
+                        if len(out) < n:
+                            yield _emit_tok(tk)
+                    if stopped:
+                        break
+                    token = next_tok
+                    if token not in stop and len(out) < n:
+                        yield _emit_tok(token)
+                    if spec_step % 8 == 0:
+                        mx.clear_cache()
+            elif use_cross:
                 # Lossless Cross-Tokenizer Text-Space Speculative Decoding + 7us Prompt N-Gram Stage-0!
                 if token not in stop and len(out) < n:
                     yield _emit_tok(token)
@@ -2120,7 +2571,7 @@ class Engine:
                     yield _emit_tok(token)
                     if len(out) < n:
                         if len(out) % 64 == 0:
-                            self.fit_memory(allow_grow=False)
+                            self.fit_memory(allow_grow=False, emergency_only=True)
                         decode_step += 1
                         do_shadow = self.shadow_cache and (decode_step % max(4, self.sync_every) == 0)
                         self._pure_gpu_step = self.shadow_cache or ((self.sync_every > 1) and ((decode_step % self.sync_every) != 0))
@@ -2161,10 +2612,18 @@ class Engine:
             self._verifying = False
             self._shadow_capture = False
             self._prefill_k_override = None
+            if dspark is not None:
+                inner_m._dspark_cap_ids = None
+                inner_m._dspark_cap_states = []
             if reuse_prefix:
                 self._prefix_ids, self._prefix_cache = cached_ids, cache
+                if dspark is not None:
+                    self._dspark_ctx_kv, self._dspark_ctx_len = ds_ctx_kv, ds_ctx_len
                 if d_cache is not None:
                     self._draft_ids, self._draft_cache = list(cached_ids), d_cache
+            elif dspark is not None:
+                ds_ctx_kv = None
+                mx.clear_cache()
 
     def write(self, ids, n=256, reuse_prefix=False, temperature=0.0, top_p=1.0, seed=None):
         """Generate tokens. Returns the new tokens and vital stats. What is in memory

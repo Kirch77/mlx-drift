@@ -9,10 +9,13 @@ Implements verified first-principles optimizations discovered for Amazon Ergo 1.
   5. Zero-training Prompt-Lookup N-Gram Stage-0 drafter (n >= 3, 7 us/draft) + Cross-Tokenizer Text-Space Speculative
      Drafter (0.08 ms boundary-safe re-tokenization, 100% lossless for any target/draft tokenizer pair!).
 """
+import json
 import time
+from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from mlx_lm.models.base import scaled_dot_product_attention
 from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
 
 # ==============================================================================
@@ -181,41 +184,88 @@ _ROUTED_SPARSE_MXFP4_V2_SRC = """
     for (int i = 0; i < 32; ++i) out[ob + i] = acc[i];
 """
 
-_ROUTED_SPARSE_2B_SRC = """
-    uint col_u16 = thread_position_in_grid.x;
-    uint bk = thread_position_in_grid.y;
-    uint H_u16 = H / 8;
+_ROUTED_SPARSE_2B_V2_SRC = """
+    uint col_u2 = thread_position_in_grid.x;        // 0 .. (H/32 - 1) = 32 2-bit weights (1 uint2) per thread!
+    uint sk = thread_position_in_grid.y;            // 0 .. SPLIT_K - 1
+    uint bk = thread_position_in_grid.z;            // 0 .. BK_DIM - 1
+    uint tid = thread_position_in_threadgroup.x;
+    uint H_u2 = H / 32;
     uint H_grp = H / 64;
-    uint grp = col_u16 >> 3;
-    if (col_u16 >= H_u16) return;
+    uint grp = col_u2 >> 1;                         // 2 threads share 1 gs=64 group!
+    if (col_u2 >= H_u2) return;
 
     uint exp_id = (uint)inds[bk];
     uint cnt = act_cnt[bk];
+    uint chunk = (cnt + SPLIT_K - 1u) / SPLIT_K;
+    uint k_start = sk * chunk;
+    uint k_end = min(cnt, k_start + chunk);
     uint a_off = bk * I_DIM;
-    const device ushort* W16 = (const device ushort*)W_T;
-    uint w_exp_off = exp_id * I_DIM * H_u16;
+
+    const device uint2* W2 = (const device uint2*)W_T;
+    uint w_exp_off = exp_id * I_DIM * H_u2;
     uint s_exp_off = exp_id * I_DIM * H_grp;
 
-    float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
-    for (uint k = 0; k < cnt; ++k) {
-        uint row = (uint)act_idx[a_off + k];
-        float av = (float)act_val[a_off + k];
-        uint p = (uint)W16[w_exp_off + row * H_u16 + col_u16];
-        float sc = (float)S_T[s_exp_off + row * H_grp + grp] * av;
-        float bi = (float)B_T[s_exp_off + row * H_grp + grp] * av;
+    threadgroup ushort tg_idx[64];
+    threadgroup float tg_val[64];
 
-        a0 += fma((float)((p >>  0) & 3u), sc, bi);
-        a1 += fma((float)((p >>  2) & 3u), sc, bi);
-        a2 += fma((float)((p >>  4) & 3u), sc, bi);
-        a3 += fma((float)((p >>  6) & 3u), sc, bi);
-        a4 += fma((float)((p >>  8) & 3u), sc, bi);
-        a5 += fma((float)((p >> 10) & 3u), sc, bi);
-        a6 += fma((float)((p >> 12) & 3u), sc, bi);
-        a7 += fma((float)((p >> 14) & 3u), sc, bi);
+    float acc[32];
+    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+    for (uint base = k_start; base < k_end; base += 64u) {
+        uint tile_n = min(64u, k_end - base);
+        if (tid < tile_n) {
+            tg_idx[tid] = act_idx[a_off + base + tid];
+            tg_val[tid] = (float)act_val[a_off + base + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint t = 0; t < tile_n; ++t) {
+            uint row = (uint)tg_idx[t];
+            float av = tg_val[t];
+            uint2 p2 = W2[w_exp_off + row * H_u2 + col_u2];
+            uint s_idx = s_exp_off + row * H_grp + grp;
+            float sc = (float)S_T[s_idx] * av;
+            float bi = (float)B_T[s_idx] * av;
+
+            uint p = p2.x;
+            acc[ 0] += fma((float)((p >>  0) & 3u), sc, bi);
+            acc[ 1] += fma((float)((p >>  2) & 3u), sc, bi);
+            acc[ 2] += fma((float)((p >>  4) & 3u), sc, bi);
+            acc[ 3] += fma((float)((p >>  6) & 3u), sc, bi);
+            acc[ 4] += fma((float)((p >>  8) & 3u), sc, bi);
+            acc[ 5] += fma((float)((p >> 10) & 3u), sc, bi);
+            acc[ 6] += fma((float)((p >> 12) & 3u), sc, bi);
+            acc[ 7] += fma((float)((p >> 14) & 3u), sc, bi);
+            acc[ 8] += fma((float)((p >> 16) & 3u), sc, bi);
+            acc[ 9] += fma((float)((p >> 18) & 3u), sc, bi);
+            acc[10] += fma((float)((p >> 20) & 3u), sc, bi);
+            acc[11] += fma((float)((p >> 22) & 3u), sc, bi);
+            acc[12] += fma((float)((p >> 24) & 3u), sc, bi);
+            acc[13] += fma((float)((p >> 26) & 3u), sc, bi);
+            acc[14] += fma((float)((p >> 28) & 3u), sc, bi);
+            acc[15] += fma((float)((p >> 30) & 3u), sc, bi);
+            p = p2.y;
+            acc[16] += fma((float)((p >>  0) & 3u), sc, bi);
+            acc[17] += fma((float)((p >>  2) & 3u), sc, bi);
+            acc[18] += fma((float)((p >>  4) & 3u), sc, bi);
+            acc[19] += fma((float)((p >>  6) & 3u), sc, bi);
+            acc[20] += fma((float)((p >>  8) & 3u), sc, bi);
+            acc[21] += fma((float)((p >> 10) & 3u), sc, bi);
+            acc[22] += fma((float)((p >> 12) & 3u), sc, bi);
+            acc[23] += fma((float)((p >> 14) & 3u), sc, bi);
+            acc[24] += fma((float)((p >> 16) & 3u), sc, bi);
+            acc[25] += fma((float)((p >> 18) & 3u), sc, bi);
+            acc[26] += fma((float)((p >> 20) & 3u), sc, bi);
+            acc[27] += fma((float)((p >> 22) & 3u), sc, bi);
+            acc[28] += fma((float)((p >> 24) & 3u), sc, bi);
+            acc[29] += fma((float)((p >> 26) & 3u), sc, bi);
+            acc[30] += fma((float)((p >> 28) & 3u), sc, bi);
+            acc[31] += fma((float)((p >> 30) & 3u), sc, bi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    uint ob = bk * H + col_u16 * 8;
-    out[ob+0]=(bfloat16_t)a0; out[ob+1]=(bfloat16_t)a1; out[ob+2]=(bfloat16_t)a2; out[ob+3]=(bfloat16_t)a3;
-    out[ob+4]=(bfloat16_t)a4; out[ob+5]=(bfloat16_t)a5; out[ob+6]=(bfloat16_t)a6; out[ob+7]=(bfloat16_t)a7;
+    uint ob = (sk * BK_DIM + bk) * H + col_u2 * 32u;
+    for (int i = 0; i < 32; ++i) out[ob + i] = acc[i];
 """
 
 _SHARED_SPARSE_4B_SK_V2_SRC = """
@@ -468,10 +518,10 @@ def _get_kernels():
             source=_ROUTED_SPARSE_MXFP4_V2_SRC,
         )
         _KERNELS["2bit"] = mx.fast.metal_kernel(
-            name="drift_routed_sparse_2b",
+            name="drift_routed_sparse_2b_v2",
             input_names=["act_idx", "act_val", "act_cnt", "inds", "W_T", "S_T", "B_T"],
             output_names=["out"],
-            source=_ROUTED_SPARSE_2B_SRC,
+            source=_ROUTED_SPARSE_2B_V2_SRC,
         )
         _KERNELS["compact_abs"] = mx.fast.metal_kernel(
             name="drift_compact_abs",
@@ -587,14 +637,17 @@ def routed_relu2_down_sparse(a_pre, inds, wt, st, bt=None, H=8192, tau=0.0, spli
         )[0]
         out = (part.sum(axis=0) if sk > 1 else part[0]).astype(mx.bfloat16)
     else:
-        out = kers["2bit"](
+        sk = int(split_k) if BK <= 16 else (2 if BK <= 64 else 1)
+        tg_x = min(64, H // 32)
+        part = kers["2bit"](
             inputs=[ai, av, ac, inds_flat, wt, st, bt],
-            template=[("H", H), ("I_DIM", I_dim)],
-            grid=(H // 8, BK, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(BK, H)],
-            output_dtypes=[mx.bfloat16],
+            template=[("H", H), ("I_DIM", I_dim), ("BK_DIM", BK), ("SPLIT_K", sk)],
+            grid=(H // 32, sk, BK),
+            threadgroup=(tg_x, 1, 1),
+            output_shapes=[(sk, BK, H)],
+            output_dtypes=[mx.float32],
         )[0]
+        out = (part.sum(axis=0) if sk > 1 else part[0]).astype(mx.bfloat16)
     return out.reshape(*orig_prefix, H)
 
 
@@ -903,3 +956,203 @@ class CrossTokenizerDrafter:
         d_txt = self.d_tok.decode(d_new)
         cand = retokenize_boundary_safe(full_target_ids, d_txt, self.t_tok)
         return cand[:k_lim]
+
+
+# ==============================================================================
+# 5. Native MLX Port of Amazon-FMR/Ergo-dspark (3.24B Block-8 Parallel Drafter)
+# ==============================================================================
+
+def _dspark_rms_fp32(x, w, eps=1e-12):
+    return mx.fast.rms_norm(x.astype(mx.float32), w.astype(mx.float32), eps).astype(x.dtype)
+
+
+class DSparkLayer(nn.Module):
+    """Single transformer layer of Amazon-FMR/Ergo-dspark with dual-source target-hidden KV injection."""
+
+    def __init__(self, hidden_size=8192, intermediate_size=16384, n_heads=64, n_kv_heads=8, head_dim=128, rope_theta=1e6, eps=1e-12):
+        super().__init__()
+        self.n_heads, self.n_kv_heads, self.head_dim, self.eps = n_heads, n_kv_heads, head_dim, eps
+        self.scale = head_dim ** -0.5
+        self.input_layernorm = nn.RMSNorm(hidden_size, eps=eps)
+        self.post_attention_layernorm = nn.RMSNorm(hidden_size, eps=eps)
+        self.q_proj = nn.Linear(hidden_size, n_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_size, n_kv_heads * head_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_size, n_kv_heads * head_dim, bias=False)
+        self.o_proj = nn.Linear(n_heads * head_dim, hidden_size, bias=False)
+        self.q_norm = nn.RMSNorm(head_dim, eps=eps)
+        self.k_norm = nn.RMSNorm(head_dim, eps=eps)
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.rope = nn.RoPE(head_dim, traditional=False, base=rope_theta)
+
+    def project_ctx_kv(self, target_hidden, offset):
+        B, T, _ = target_hidden.shape
+        k = self.k_proj(target_hidden).reshape(B, T, self.n_kv_heads, self.head_dim)
+        k = _dspark_rms_fp32(k, self.k_norm.weight, self.eps).transpose(0, 2, 1, 3)
+        k = self.rope(k, offset=offset)
+        v = self.v_proj(target_hidden).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        return k, v
+
+    def __call__(self, h, k_ctx, v_ctx, q_offset, mask):
+        B, L, _ = h.shape
+        xn = _dspark_rms_fp32(h, self.input_layernorm.weight, self.eps)
+        q = self.rope(
+            _dspark_rms_fp32(self.q_proj(xn).reshape(B, L, self.n_heads, self.head_dim), self.q_norm.weight, self.eps).transpose(0, 2, 1, 3),
+            offset=q_offset,
+        )
+        kq = self.rope(
+            _dspark_rms_fp32(self.k_proj(xn).reshape(B, L, self.n_kv_heads, self.head_dim), self.k_norm.weight, self.eps).transpose(0, 2, 1, 3),
+            offset=q_offset,
+        )
+        vq = self.v_proj(xn).reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        k_all = mx.concatenate([k_ctx, kq], axis=2) if k_ctx is not None else kq
+        v_all = mx.concatenate([v_ctx, vq], axis=2) if v_ctx is not None else vq
+        out = scaled_dot_product_attention(q, k_all, v_all, cache=None, scale=self.scale, mask=mask)
+        h = h + self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+        hn = _dspark_rms_fp32(h, self.post_attention_layernorm.weight, self.eps)
+        return h + self.down_proj(nn.silu(self.gate_proj(hn)) * self.up_proj(hn))
+
+
+class ErgoDSparkMLX(nn.Module):
+    """Native Apple Silicon MLX implementation of Amazon-FMR/Ergo-dspark (3.24B, 5-layer parallel block-8 drafter).
+    Injects target hidden states from `target_layer_ids=[1,16,31,46,61]` via 8-bit `fc + hidden_norm`,
+    runs a 6-bit 5-layer causal block-8 backbone (~2.5 GB RAM, ~14 ms/block), applies the rank-256 Markov
+    logit-bias head + confidence head for dynamic block truncation, and supports both greedy and lossless
+    probabilistic speculative rejection sampling."""
+
+    def __init__(self, folder, quant_bits=6):
+        super().__init__()
+        folder = Path(folder)
+        self.cfg = json.loads((folder / "config.json").read_text())
+        dc = self.cfg.get("dflash_config", {})
+        self.block_size = int(self.cfg.get("block_size", 8))
+        self.mask_token_id = int(dc.get("mask_token_id", 4))
+        self.target_layer_ids = list(dc.get("target_layer_ids", [1, 16, 31, 46, 61]))
+        H = int(self.cfg["hidden_size"])
+        I = int(self.cfg["intermediate_size"])
+        eps = float(self.cfg.get("rms_norm_eps", 1e-12))
+        theta = float(self.cfg.get("rope_theta", 1e6))
+        self.eps = eps
+
+        self.fc = nn.Linear(len(self.target_layer_ids) * H, H, bias=False)
+        self.hidden_norm = nn.RMSNorm(H, eps=eps)
+        self.layers = [
+            DSparkLayer(H, I, self.cfg["num_attention_heads"], self.cfg["num_key_value_heads"], self.cfg["head_dim"], theta, eps)
+            for _ in range(self.cfg["num_hidden_layers"])
+        ]
+        self.norm = nn.RMSNorm(H, eps=eps)
+
+        raw = mx.load(str(folder / "model.safetensors"))
+        self.fc.weight = raw["fc.weight"]
+        self.hidden_norm.weight = raw["hidden_norm.weight"]
+        self.norm.weight = raw["norm.weight"]
+        for i, l in enumerate(self.layers):
+            p = f"layers.{i}."
+            l.input_layernorm.weight = raw[p + "input_layernorm.weight"]
+            l.post_attention_layernorm.weight = raw[p + "post_attention_layernorm.weight"]
+            l.q_proj.weight = raw[p + "self_attn.q_proj.weight"]
+            l.k_proj.weight = raw[p + "self_attn.k_proj.weight"]
+            l.v_proj.weight = raw[p + "self_attn.v_proj.weight"]
+            l.o_proj.weight = raw[p + "self_attn.o_proj.weight"]
+            l.q_norm.weight = raw[p + "self_attn.q_norm.weight"]
+            l.k_norm.weight = raw[p + "self_attn.k_norm.weight"]
+            l.gate_proj.weight = raw[p + "mlp.gate_proj.weight"]
+            l.up_proj.weight = raw[p + "mlp.up_proj.weight"]
+            l.down_proj.weight = raw[p + "mlp.down_proj.weight"]
+
+        self.markov_w1 = raw["markov_head.markov_w1.weight"]
+        self.markov_w2_t = raw["markov_head.markov_w2.weight"].T
+        self.conf_w = raw["confidence_head.proj.weight"]
+        self.conf_b = raw["confidence_head.proj.bias"]
+        del raw
+
+        if quant_bits in (4, 6, 8):
+            # Keep `fc` at 8-bit to preserve its wide [-382, +239] dynamic range; quantize 5-layer backbone to quant_bits
+            nn.quantize(self.fc, group_size=64, bits=8)
+            for l in self.layers:
+                nn.quantize(l, group_size=64, bits=quant_bits)
+
+        self._blk_causal = mx.where(
+            mx.arange(self.block_size)[:, None] >= mx.arange(self.block_size)[None, :], 0.0, -1e9
+        ).astype(mx.bfloat16)
+        mx.eval(self.parameters(), self.markov_w1, self.markov_w2_t, self.conf_w, self.conf_b, self._blk_causal)
+        mx.clear_cache()
+
+    @staticmethod
+    def is_dspark_dir(folder):
+        cfg_p = Path(folder) / "config.json"
+        if not cfg_p.exists():
+            return False
+        try:
+            cfg = json.loads(cfg_p.read_text())
+            return ("DSparkDraftModel" in (cfg.get("architectures") or [])) or ("dflash_config" in cfg)
+        except Exception:
+            return False
+
+    def make_ctx_cache(self):
+        return [None] * len(self.layers), 0
+
+    def trim_ctx(self, ctx_kv, ctx_len, keep_len):
+        if keep_len <= 0:
+            return self.make_ctx_cache()
+        if keep_len >= ctx_len:
+            return ctx_kv, ctx_len
+        for i in range(len(self.layers)):
+            if ctx_kv[i] is not None:
+                ctx_kv[i] = (ctx_kv[i][0][:, :, :keep_len, :], ctx_kv[i][1][:, :, :keep_len, :])
+        return ctx_kv, keep_len
+
+    def append_ctx(self, ctx_kv, ctx_len, captured_states):
+        """Project newly accepted target hidden states [h_l0..h_l4] into DSpark's incremental KV cache."""
+        cat = mx.concatenate([s.astype(mx.bfloat16) for s in captured_states], axis=-1)
+        th = _dspark_rms_fp32(self.fc(cat), self.hidden_norm.weight, self.eps)
+        T_new = th.shape[1]
+        for i, l in enumerate(self.layers):
+            kn, vn = l.project_ctx_kv(th, offset=ctx_len)
+            if ctx_kv[i] is None:
+                ctx_kv[i] = (kn, vn)
+            else:
+                ctx_kv[i] = (mx.concatenate([ctx_kv[i][0], kn], axis=2), mx.concatenate([ctx_kv[i][1], vn], axis=2))
+        return ctx_kv, ctx_len + T_new
+
+    def draft_block(self, cur_tok, ctx_kv, ctx_len, embed_fn, lm_head_fn, n_draft=7, conf_thr=0.35, min_draft=2,
+                    temp=0.0, top_p=0.95, rng=None, probs_fn=None, sample_fn=None, ban_ids=(7, 8, 10, 11)):
+        """Draft up to `n_draft` (default 7) native Ergo tokens in ONE 5-layer parallel pass (~14 ms)."""
+        B_sz = self.block_size
+        n_d = max(1, min(int(n_draft), B_sz))
+        blk = [int(cur_tok)] + [self.mask_token_id] * (B_sz - 1)
+        h = embed_fn(mx.array([blk], dtype=mx.uint32)).astype(mx.bfloat16)
+        mask = (
+            mx.concatenate([mx.zeros((B_sz, ctx_len), dtype=mx.bfloat16), self._blk_causal], axis=1)[None, None]
+            if ctx_len > 0 else self._blk_causal[None, None]
+        )
+        for i, l in enumerate(self.layers):
+            kc, vc = ctx_kv[i] if ctx_kv[i] is not None else (None, None)
+            h = l(h, kc, vc, q_offset=ctx_len, mask=mask)
+        hn = _dspark_rms_fp32(h[:, :n_d, :], self.norm.weight, self.eps)
+        base_logits = lm_head_fn(hn)[0]
+        mx.eval(base_logits, hn)
+
+        ban_idx = mx.array(ban_ids, dtype=mx.uint32) if ban_ids else None
+        drafts, confs, q_probs = [], [], []
+        prev = int(cur_tok)
+        for j in range(n_d):
+            me = self.markov_w1[prev]
+            lg = base_logits[j] + (me @ self.markov_w2_t)
+            if ban_idx is not None:
+                lg = mx.array(lg)
+                lg[ban_idx] = mx.array(-1e9, dtype=lg.dtype)
+            cf = float(mx.sigmoid((mx.concatenate([hn[0, j], me]) @ self.conf_w.T + self.conf_b)[0]).item())
+            if conf_thr > 0.0 and j >= min_draft and cf < conf_thr:
+                break
+            if temp > 0.0 and probs_fn is not None and sample_fn is not None:
+                qp = probs_fn(lg, temp, top_p)
+                tk = sample_fn(qp, rng)
+                q_probs.append(qp)
+            else:
+                tk = int(lg.argmax().item())
+            drafts.append(tk)
+            confs.append(cf)
+            prev = tk
+        return drafts, confs, q_probs

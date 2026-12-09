@@ -40,7 +40,7 @@ def _has_local_35b():
 
 class TestMlxDriftUnit(unittest.TestCase):
     def test_version_and_exports(self):
-        self.assertEqual(mlx_drift.__version__, "0.4.0")
+        self.assertEqual(mlx_drift.__version__, "0.5.0")
         self.assertTrue(hasattr(mlx_drift, "Engine"))
         self.assertTrue(hasattr(mlx_drift, "Paged"))
 
@@ -217,6 +217,43 @@ class TestMlxDriftIntegration(unittest.TestCase):
             self.assertGreater(st2["tokens_per_second"], 90.0)
         finally:
             eng.close()
+
+    def test_v2_2bit_sparse_and_dspark_helpers(self):
+        from mlx_drift.ergo_ops import DSparkLayer, ErgoDSparkMLX, routed_relu2_down_sparse
+        from mlx_drift.server import resolve_draft, resolve_model
+
+        # 1. V2 uint2 2-bit ReLU² sparse Metal kernel numerical exactness (cos > 0.9999)
+        mx.random.seed(11)
+        E, I, H, K = 8, 512, 1024, 4
+        wf = (mx.random.normal((E, I, H)) * 0.02).astype(mx.bfloat16)
+        wt, st, bt = mx.quantize(wf, group_size=64, bits=2)
+        a_pre = (mx.random.normal((1, K, I)) - 1.1).astype(mx.bfloat16)
+        inds = mx.array([[0, 2, 5, 7]], dtype=mx.uint32)
+        mx.eval(wt, st, bt, a_pre, inds)
+        w_ref = mx.dequantize(wt[inds[0]], st[inds[0]], bt[inds[0]], group_size=64, bits=2).astype(mx.float32)
+        y_ref = mx.einsum("ki,kih->kh", mx.square(mx.maximum(a_pre[0].astype(mx.float32), 0.0)), w_ref)
+        y_sp = routed_relu2_down_sparse(a_pre, inds, wt, st, bt, H=H, tau=0.0, split_k=4)[0].astype(mx.float32)
+        mx.eval(y_ref, y_sp)
+        cos = float(((y_ref * y_sp).sum() / (mx.linalg.norm(y_ref) * mx.linalg.norm(y_sp) + 1e-12)).item())
+        self.assertGreater(cos, 0.9999)
+
+        # 2. DSparkLayer dual-source KV injection + causal block attention shape & finite check
+        layer = DSparkLayer(hidden_size=256, intermediate_size=512, n_heads=4, n_kv_heads=2, head_dim=64)
+        th = mx.random.normal((1, 10, 256)).astype(mx.bfloat16)
+        kc, vc = layer.project_ctx_kv(th, offset=0)
+        h_blk = mx.random.normal((1, 8, 256)).astype(mx.bfloat16)
+        cm = mx.where(mx.arange(8)[:, None] >= mx.arange(8)[None, :], 0.0, -1e9).astype(mx.bfloat16)
+        mask = mx.concatenate([mx.zeros((8, 10), dtype=mx.bfloat16), cm], axis=1)[None, None]
+        out = layer(h_blk, kc, vc, q_offset=10, mask=mask)
+        mx.eval(out)
+        self.assertEqual(out.shape, (1, 8, 256))
+        self.assertFalse(bool(mx.isnan(out).any().item()))
+
+        # 3. Auto-draft resolution pairs Amazon Ergo with Amazon-FMR/Ergo-dspark
+        self.assertEqual(resolve_draft("auto", resolve_model("ergo")), "Amazon-FMR/Ergo-dspark")
+        self.assertEqual(resolve_draft("auto", resolve_model("qwen397b")), "mlx-community/Qwen3.5-0.8B-4bit")
+        self.assertIsNone(resolve_draft("", resolve_model("ergo")))
+        self.assertFalse(ErgoDSparkMLX.is_dspark_dir("/nonexistent/path"))
 
 
 if __name__ == "__main__":

@@ -36,10 +36,12 @@ MODELS = {
     "35b": "mlx-community/Qwen3.5-35B-A3B-4bit",
 }
 DRAFTS = {
+    "auto": "auto",
+    "dspark": "Amazon-FMR/Ergo-dspark",
     "0.8b": "mlx-community/Qwen3.5-0.8B-4bit",
     "2b": "mlx-community/Qwen3.5-2B-4bit",
 }
-DEFAULTS = dict(model="ergo", draft="0.8b", sync=3, keep=1.0, headroom=35.0, bar=0.06, prompt_bar=0.15, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5, warm_ratio="auto", sandwich_k=None)
+DEFAULTS = dict(model="ergo", draft="auto", sync=2, keep=1.0, headroom=37.0, bar=0.09, prompt_bar=0.08, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5, warm_ratio="auto", sandwich_k=None)
 SNAPS = RUNS / "snapshots"
 MLX = ThreadPoolExecutor(max_workers=1)     # keep all MLX/Metal GPU ops on one consistent thread
 STATE = dict(eng=None, cfg=None, stop=False, msgs=[], api_msgs=[])
@@ -53,11 +55,24 @@ def resolve_model(name):
 
 
 def resolve_draft(name, model_id):
-    if not name:
+    if not name or str(name).lower() == "none":
         return None
+    low_m = model_id.lower()
+    if name == "auto":
+        if "ergo" in low_m:
+            return DRAFTS["dspark"]
+        if "qwen3.5" in low_m:
+            return DRAFTS["0.8b"]
+        return None
+    if name == "dspark":
+        return DRAFTS["dspark"] if "ergo" in low_m else None
     if name in DRAFTS:
-        # Only pair Qwen3.5 drafts with Qwen3.5 models (matching tokenizer)
-        return DRAFTS[name] if "qwen3.5" in model_id.lower() else None
+        # Pair Qwen3.5 drafts with Qwen3.5 models; auto-upgrade default "0.8b" to Ergo-dspark on Ergo
+        if "qwen3.5" in low_m:
+            return DRAFTS[name]
+        if "ergo" in low_m and name == "0.8b":
+            return DRAFTS["dspark"]
+        return None
     return name
 
 
@@ -110,15 +125,16 @@ def get_engine(cfg):
             gc.collect()
             mx.clear_cache()
         if is_ergo:
+            ergo_sync = min(2, max(1, int(cfg.get("sync", 2))))
             STATE["eng"] = Engine(
-                model_id, keep=cfg["keep"], bar=0.04, prompt_bar=1.0, stand_in=True,
-                chunk=max(256, int(cfg["chunk"])), kv_bits=cfg["kv_bits"], kv_pages=cfg["kv_pages"],
+                model_id, keep=cfg["keep"], bar=0.09 if ergo_sync > 1 else 0.08, prompt_bar=0.08, stand_in=True,
+                chunk=32, kv_bits=cfg["kv_bits"], kv_pages=cfg["kv_pages"],
                 quant_non_experts="4" if cfg["qne"] == "auto" else cfg["qne"],
-                headroom_gb=max(35.0, float(cfg["headroom"])), sync_every=9999,
-                draft_model=draft_id, draft_k=5, draft_margin=cfg["draft_margin"],
+                headroom_gb=max(37.0, float(cfg["headroom"])), sync_every=ergo_sync,
+                draft_model=draft_id, draft_k=7, draft_margin=cfg["draft_margin"],
                 expert_tau=cfg["expert_tau"], warm_ratio=0.0,
-                shadow_cache=True, sandwich_k=cfg.get("sandwich_k"), prefill_k_bulk=4,
-                relu2_tau=0.0, ergo_had64=True, ergo_sparse_routed=True, ahead=0,
+                shadow_cache=False, sandwich_k=cfg.get("sandwich_k"), prefill_k_bulk=None,
+                relu2_tau=0.0, ergo_had64=True, ergo_sparse_routed=False, ahead=1, verify_max_fetch=3,
             )
         else:
             STATE["eng"] = Engine(model_id, keep=cfg["keep"], bar=cfg["bar"], prompt_bar=cfg["prompt_bar"],
@@ -131,6 +147,8 @@ def get_engine(cfg):
         STATE["api_msgs"] = []
     eng = STATE["eng"]
     if is_ergo:
+        eng.sync_every = min(2, max(1, int(cfg.get("sync", 2))))
+        eng.bar = 0.09 if eng.sync_every > 1 else 0.08
         sk = cfg.get("sandwich_k")
         n_p = len(eng.paged)
         for idx_p, p in enumerate(eng.paged):
@@ -460,9 +478,9 @@ HTML = r"""<!doctype html>
     <div>
       <div class="sec-title">Speed &amp; Sampling</div>
       <div class="fgrid">
-        <label class="fld">Spec Draft<select id="draft" onchange="syncTitle()"><option value="0.8b" selected>Qwen3.5-0.8B</option><option value="2b">Qwen3.5-2B</option><option value="">Off</option></select></label>
+        <label class="fld">Spec Draft<select id="draft" onchange="syncTitle()"><option value="auto" selected>Auto (DSpark / 0.8B)</option><option value="dspark">Ergo-DSpark (3.24B)</option><option value="0.8b">Qwen3.5-0.8B</option><option value="2b">Qwen3.5-2B</option><option value="">Off</option></select></label>
         <label class="fld">Adaptive Top-K<select id="tau"><option value="1.0" selected>1.00 (Exact)</option><option value="0.80">0.80 (Fast)</option><option value="0.72">0.72 (Turbo)</option></select></label>
-        <label class="fld">Temperature<select id="temp"><option value="0.0" selected>0.0 (Greedy)</option><option value="0.6">0.6 (Chat)</option><option value="0.8">0.8 (Creative)</option></select></label>
+        <label class="fld">Temperature<select id="temp"><option value="0.6" selected>0.6 (Natural)</option><option value="0.0">0.0 (Greedy)</option><option value="0.8">0.8 (Creative)</option></select></label>
         <label class="fld">Spec Margin<input id="margin" type="number" step="0.5" value="2.5"></label>
         <label class="fld">Dual-Tier 2-bit<select id="warm"><option value="auto" selected>Auto</option><option value="0.0">Off (All 4b)</option><option value="0.50">50% Warm 2b</option><option value="0.65">65% Warm 2b</option></select></label>
         <label class="fld">Sandwich-K<select id="sandk"><option value="" selected>Off (Full K=8)</option><option value="6">6 (20+ tok/s)</option><option value="5">5 (Turbo)</option></select></label>

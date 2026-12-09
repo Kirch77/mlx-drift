@@ -74,24 +74,28 @@ def main(argv=None):
             eng.close()
     elif args.cmd == "run":
         from .engine import Engine
-        from .server import resolve_model
+        from .server import resolve_model, resolve_draft
         m_id = resolve_model(args.model)
         is_ergo = "ergo" in m_id.lower()
+        d_id = resolve_draft(args.draft if args.draft is not None else ("auto" if is_ergo else None), m_id)
         eng = Engine(
             m_id,
-            headroom_gb=args.headroom or (35.0 if is_ergo else None),
-            draft_model=args.draft,
+            headroom_gb=args.headroom or (37.0 if is_ergo else None),
+            draft_model=d_id,
             expert_tau=args.expert_tau,
             draft_margin=args.draft_margin,
             warm_ratio=0.0 if is_ergo else args.warm_ratio,
-            shadow_cache=args.shadow_cache or is_ergo,
-            sync_every=9999 if is_ergo else None,
-            bar=0.04 if is_ergo else None,
-            prompt_bar=1.0 if is_ergo else None,
-            chunk=256 if is_ergo else 32,
-            prefill_k_bulk=4 if is_ergo else None,
+            shadow_cache=args.shadow_cache,
+            sync_every=2 if is_ergo else None,
+            bar=0.09 if is_ergo else None,
+            prompt_bar=0.08 if is_ergo else None,
+            chunk=32 if is_ergo else 32,
+            prefill_k_bulk=None,
             sandwich_k=args.sandwich_k,
             relu2_tau=args.relu2_tau,
+            ergo_sparse_routed=False if is_ergo else True,
+            ahead=1 if is_ergo else None,
+            verify_max_fetch=3 if is_ergo else None,
         )
         try:
             text = " ".join(args.prompt) or "Why is the sky blue? Answer in three sentences."
