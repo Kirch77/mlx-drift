@@ -39,7 +39,7 @@ DRAFTS = {
     "0.8b": "mlx-community/Qwen3.5-0.8B-4bit",
     "2b": "mlx-community/Qwen3.5-2B-4bit",
 }
-DEFAULTS = dict(model="ergo", draft="0.8b", sync=3, keep=1.0, headroom=35.0, bar=0.06, prompt_bar=0.15, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5, warm_ratio="auto", sandwich_k=6)
+DEFAULTS = dict(model="ergo", draft="0.8b", sync=3, keep=1.0, headroom=35.0, bar=0.06, prompt_bar=0.15, chunk=128, stand_in=True, think=False, expert_tau=1.0, draft_margin=2.5, warm_ratio="auto", sandwich_k=None)
 SNAPS = RUNS / "snapshots"
 MLX = ThreadPoolExecutor(max_workers=1)     # keep all MLX/Metal GPU ops on one consistent thread
 STATE = dict(eng=None, cfg=None, stop=False, msgs=[], api_msgs=[])
@@ -465,7 +465,7 @@ HTML = r"""<!doctype html>
         <label class="fld">Temperature<select id="temp"><option value="0.0" selected>0.0 (Greedy)</option><option value="0.6">0.6 (Chat)</option><option value="0.8">0.8 (Creative)</option></select></label>
         <label class="fld">Spec Margin<input id="margin" type="number" step="0.5" value="2.5"></label>
         <label class="fld">Dual-Tier 2-bit<select id="warm"><option value="auto" selected>Auto</option><option value="0.0">Off (All 4b)</option><option value="0.50">50% Warm 2b</option><option value="0.65">65% Warm 2b</option></select></label>
-        <label class="fld">Sandwich-K<select id="sandk"><option value="6" selected>6 (20+ tok/s)</option><option value="">Off (Full K=8)</option><option value="5">5 (Turbo)</option></select></label>
+        <label class="fld">Sandwich-K<select id="sandk"><option value="" selected>Off (Full K=8)</option><option value="6">6 (20+ tok/s)</option><option value="5">5 (Turbo)</option></select></label>
         <label class="fld">Max Tokens<input id="ntok" type="number" value="384"></label>
       </div>
     </div>

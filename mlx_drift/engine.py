@@ -502,14 +502,35 @@ class Paged(nn.Module):
             keep_old = res_slots[np.argsort(-w)[:new_slots]]
         else:
             keep_old = res_slots
-        new_arrays = [mx.zeros((new_slots, *sh), dtype=plain(dt)) for _, sh, dt in self._param_meta]
-        shown = [raw.view(dt) for raw, (_, _, dt) in zip(new_arrays, self._param_meta)]
-        mx.eval(new_arrays, shown)
-        new_views = [np.frombuffer(a, dtype=np.uint8).reshape(new_slots, -1) for a in new_arrays]
-        n_keep = len(keep_old)
-        if n_keep:
-            for nv, ov in zip(new_views, self.views):
-                nv[:n_keep] = ov[keep_old]
+        if self._sparse_down:
+            new_arrays, shown, new_views = [], [], []
+            for nm, sh, dt in self._param_meta:
+                if nm.startswith("down_proj."):
+                    z = mx.zeros((1,), dtype=mx.uint8)
+                    new_arrays.append(z)
+                    shown.append(mx.zeros((1,), dtype=mx.uint32 if nm.endswith(".weight") else mx.uint8))
+                    new_views.append(np.frombuffer(z, dtype=np.uint8))
+                else:
+                    a = mx.zeros((new_slots, *sh), dtype=plain(dt))
+                    s = a.view(dt)
+                    mx.eval(a, s)
+                    new_arrays.append(a)
+                    shown.append(s)
+                    new_views.append(np.frombuffer(a, dtype=np.uint8).reshape(new_slots, -1))
+            n_keep = len(keep_old)
+            if n_keep:
+                for (nm, _, _), nv, ov in zip(self._param_meta, new_views, self.views):
+                    if not nm.startswith("down_proj."):
+                        nv[:n_keep] = ov[keep_old]
+        else:
+            new_arrays = [mx.zeros((new_slots, *sh), dtype=plain(dt)) for _, sh, dt in self._param_meta]
+            shown = [raw.view(dt) for raw, (_, _, dt) in zip(new_arrays, self._param_meta)]
+            mx.eval(new_arrays, shown)
+            new_views = [np.frombuffer(a, dtype=np.uint8).reshape(new_slots, -1) for a in new_arrays]
+            n_keep = len(keep_old)
+            if n_keep:
+                for nv, ov in zip(new_views, self.views):
+                    nv[:n_keep] = ov[keep_old]
         new_expert_in = np.full(new_slots, -1, dtype=np.int32)
         new_slot_of = np.full(len(self.slot_of), -1, dtype=np.int32)
         for new_s, old_s in enumerate(keep_old):
@@ -530,13 +551,6 @@ class Paged(nn.Module):
                 ns_v[:n_keep] = self._dn_st_v[keep_old]
             em._dn_wt, em._dn_st = new_wt, new_st
             self._dn_wt_v, self._dn_st_v = nw_v, ns_v
-            for idx_d, (nm, _, _) in enumerate(self._param_meta):
-                if nm.startswith("down_proj."):
-                    z = mx.zeros((1,), dtype=mx.uint8)
-                    self.arrays[idx_d] = z
-                    self.views[idx_d] = np.frombuffer(z, dtype=np.uint8)
-            em.down_proj["weight"] = mx.zeros((1,), dtype=mx.uint32)
-            em.down_proj["scales"] = mx.zeros((1,), dtype=mx.uint8)
         self._res_ids = None
         del old_arrays, old_views
         if new_slots > n_keep:
@@ -1457,7 +1471,25 @@ class Engine:
             for idx_p, p in enumerate(self.paged):
                 if 3 <= idx_p < n_p - 3:
                     p._layer_k = min(p.k, self.sandwich_k)
-        is_ergo = getattr(self._lm_root, "model_type", None) == "ergo" or (folder / "ergo.py").exists()
+        self._is_ergo = is_ergo = getattr(self._lm_root, "model_type", None) == "ergo" or (folder / "ergo.py").exists()
+        self._extra_stop_ids = set()
+        gc_path = folder / "generation_config.json"
+        if gc_path.exists():
+            try:
+                gcfg = json.loads(gc_path.read_text())
+                eids = gcfg.get("eos_token_id")
+                if isinstance(eids, list):
+                    self._extra_stop_ids.update(int(x) for x in eids)
+                elif isinstance(eids, int):
+                    self._extra_stop_ids.add(eids)
+            except Exception:
+                pass
+        if is_ergo:
+            try:
+                c2 = self.tok.encode("<ctrl2>", add_special_tokens=False)
+                self._ergo_ctrl2_id = int(c2[0]) if len(c2) == 1 else 9
+            except Exception:
+                self._ergo_ctrl2_id = 9
         if is_ergo and qne in ("4", "ergo", "mixed") and self.ergo_had64:
             # Ergo-optimized spine: fused ResidualGate, Fused QKV 4-bit Had64 Attn (FP32 q/k_norm!),
             # 4-bit SharedExpert (Had64 up_proj + V2 uint4+TG+Split-K=16 Sparse down_proj), 8-bit embed, 4-bit lm_head
@@ -1834,7 +1866,11 @@ class Engine:
         rng = np.random.default_rng(seed) if temp > 0 else None
         cache, prefix_hit = self._prepare_cache(ids, reuse_prefix)
         cached_ids = ids[:prefix_hit]
-        stop, out, t0, reads0 = set(self.tok.eos_token_ids), [], time.perf_counter(), self.reads
+        stop = set(self.tok.eos_token_ids) | getattr(self, "_extra_stop_ids", set())
+        # On Amazon Ergo with enable_thinking=False (prompt already ends with <ctrl2>), a second <ctrl2> marks end-of-answer!
+        if getattr(self, "_is_ergo", False) and ids and ids[-1] == getattr(self, "_ergo_ctrl2_id", 9):
+            stop.add(getattr(self, "_ergo_ctrl2_id", 9))
+        out, t0, reads0 = [], time.perf_counter(), self.reads
         step = lambda *tokens: self.model(mx.array([tokens]), cache=cache)[0, -1]
         n_pre = max(len(ids) - 1, 0)
         try:
